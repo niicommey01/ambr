@@ -8,7 +8,6 @@
 #![no_main]
 
 use aya_ebpf::{
-    bindings::BPF_NOEXIST,
     helpers::{bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_kernel},
     macros::{kprobe, kretprobe, map},
     maps::{LruHashMap, LruPerCpuHashMap},
@@ -41,7 +40,7 @@ pub struct Call {
 // LRU maps, so entries left by dead processes or missed returns cannot fill them up.
 // TRAFFIC is per CPU so that threads of one process can count without atomics.
 #[map]
-static TRAFFIC: LruPerCpuHashMap<Key, Bytes> = LruPerCpuHashMap::with_max_entries(16384, 0);
+static TRAFFIC: LruPerCpuHashMap<Key, Bytes> = LruPerCpuHashMap::with_max_entries(4096, 0);
 #[map]
 static CALLS: LruHashMap<u64, Call> = LruHashMap::with_max_entries(16384, 0);
 

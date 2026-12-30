@@ -9,10 +9,11 @@ pub async fn run_recorder(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut last: HashMap<String, (u64, u64)> = HashMap::new();
     let interval = Duration::from_secs(interval_secs);
+    let mut networks = Networks::new_with_refreshed_list();
 
     loop {
         tokio::time::sleep(interval).await;
-        let networks = Networks::new_with_refreshed_list();
+        networks.refresh(true);
 
         for (name, data) in &networks {
             let rx = data.total_received();
@@ -21,7 +22,8 @@ pub async fn run_recorder(
                 let rx_delta = rx.saturating_sub(prev_rx) as i64;
                 let tx_delta = tx.saturating_sub(prev_tx) as i64;
 
-                if rx_delta >= 0 && tx_delta >= 0 {
+                // Idle interfaces would otherwise add a row of zeros every interval.
+                if rx_delta > 0 || tx_delta > 0 {
                     if let Err(e) = db::save_delta(&pool, name, &rx_delta, &tx_delta).await {
                         eprintln!("ambr recorder: failed to save delta for {name}: {e}");
                     }

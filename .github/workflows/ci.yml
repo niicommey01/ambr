@@ -32,6 +32,13 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Release binary stays under 8 MB
+        run: |
+          cargo build --release
+          size=$(stat -c %s target/release/ambr)
+          echo "ambr is $size bytes"
+          test "$size" -le 8000000
+
   # Releases ship for these platforms too, so make sure they keep building.
   test-macos:
     name: Test (macOS)

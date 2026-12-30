@@ -1,86 +1,91 @@
-//! Daemon mode: run recorder + samplers in background and serve snapshots over a Unix socket
-//! so the TUI (or other clients) can attach and display data without running as root or
-//! holding the DB open.
+//! The background daemon, and the client the TUI uses to talk to it.
+//!
+//! The daemon records traffic and owns the database. Run as root it serves the whole
+//! machine from `/run/ambr/ambr.sock`; otherwise it serves only the user running it.
+//!
+//! Each message is a little-endian `u32` length followed by that much JSON. The client
+//! sends a [`Request`] and gets one [`Response`] back.
 
-use crate::{db, live, processes, recorder};
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use crate::{db, process_recorder, processes, recorder};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
 
-#[derive(Serialize, Deserialize)]
-pub struct SnapshotMessage {
-    pub processes: Vec<ProcessMessage>,
-    pub live_session: (f64, f64, f64),
-    pub live_by_interface: Vec<LiveInterfaceMessage>,
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+const SYSTEM_SOCKET: &str = "/var/run/ambr/ambr.sock";
+const MAX_REQUEST: usize = 4 * 1024;
+const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Request {
+    History,
+    /// Per-process totals over the last `hours` hours.
+    Processes {
+        hours: u32,
+    },
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct ProcessMessage {
-    pub pid: i32,
-    pub name: String,
-    pub rx_mib: f64,
-    pub tx_mib: f64,
-    pub total_mib: f64,
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Response {
+    History(db::History),
+    Processes(Vec<db::ProcessPeriodRow>),
+    /// This user may not read the daemon's data.
+    Denied,
+    Error(String),
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct LiveInterfaceMessage {
-    pub interface: String,
-    pub rx_mib: f64,
-    pub tx_mib: f64,
-    pub total_mib: f64,
-}
-
-pub fn daemon_socket_path() -> Option<PathBuf> {
+fn user_socket_path() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .or_else(dirs::data_local_dir)
         .map(|p| p.join("ambr").join("ambr.sock"))
 }
 
-pub async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let db_path = crate::default_db_path()?;
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true);
-    let pool = sqlx::SqlitePool::connect_with(options).await?;
-    db::init_db(&pool).await?;
+// ---- Server ----
 
+struct Server {
+    pool: sqlx::SqlitePool,
+    pending: processes::PendingBytes,
+    /// Users, besides root and the daemon's own, who may read the data.
+    allowed_uids: Vec<u32>,
+}
+
+/// Record traffic and answer clients until told to stop.
+pub async fn run_daemon(allowed_uids: Vec<u32>) -> Result<(), Error> {
+    let socket = if crate::is_root() {
+        PathBuf::from(SYSTEM_SOCKET)
+    } else {
+        user_socket_path().ok_or("could not find a directory for the daemon socket")?
+    };
+    // Bind before recording: two daemons would count everything twice.
+    let listener = bind(&socket)?;
+
+    let pool = db::open(&crate::default_db_path()?).await?;
     let pool_rec = pool.clone();
     tokio::spawn(async move {
         let _ = recorder::run_recorder(pool_rec, 10).await;
     });
-
-    let live_state = live::spawn_live_sampler(Duration::from_millis(200));
-    // spawn_process_sampler already tries eBPF first and falls back to
-    // packet capture internally, so no platform-specific branch is needed here.
-    let process_state = processes::spawn_process_sampler(Duration::from_millis(200));
-
-    let pool_pr = pool.clone();
-    let process_state_pr = process_state.clone();
+    let pending = processes::spawn_process_sampler(Duration::from_millis(200));
+    let (pool_pr, pending_pr) = (pool.clone(), pending.clone());
     tokio::spawn(async move {
-        let _ = crate::process_recorder::run_process_recorder(pool_pr, process_state_pr).await;
+        let _ = process_recorder::run_process_recorder(pool_pr, pending_pr).await;
     });
+    eprintln!("ambr daemon: listening on {}", socket.display());
 
-    let sock_path = daemon_socket_path().ok_or(
-        "could not resolve daemon socket path (set XDG_RUNTIME_DIR or have data_local_dir)",
-    )?;
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(&sock_path);
-    }
-    if let Some(parent) = sock_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let listener = UnixListener::bind(&sock_path)?;
-    eprintln!("ambr daemon: listening on {}", sock_path.display());
-
-    let live_state = Arc::new(live_state);
-    let process_state = Arc::new(process_state);
-
+    let server = Arc::new(Server {
+        pool,
+        pending,
+        allowed_uids,
+    });
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     loop {
@@ -91,154 +96,257 @@ pub async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>
         };
         match accepted {
             Ok((stream, _)) => {
-                let live_state = Arc::clone(&live_state);
-                let process_state = Arc::clone(&process_state);
+                let server = Arc::clone(&server);
                 tokio::spawn(async move {
-                    let _ = serve_client(stream, live_state, process_state).await;
+                    let allowed = stream
+                        .peer_cred()
+                        .is_ok_and(|peer| server.may_read(peer.uid()));
+                    // An error here only means that this client went away.
+                    let _ = server.serve(stream, allowed).await;
                 });
             }
-            Err(e) => eprintln!("ambr daemon: accept error: {}", e),
+            Err(e) => {
+                eprintln!("ambr daemon: accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 
     // Save what was counted since the last periodic flush.
-    crate::process_recorder::flush(&pool, &process_state).await?;
-    let _ = std::fs::remove_file(&sock_path);
+    process_recorder::flush(&server.pool, &server.pending).await?;
+    let _ = std::fs::remove_file(&socket);
     Ok(())
 }
 
-fn into_snapshot_message(
-    live_state: &live::SharedLiveSnapshot,
-    process_state: &processes::SharedProcessSnapshot,
-) -> SnapshotMessage {
-    let (live_session, live_by_interface) = (|| {
-        let snap = live_state.lock().ok()?;
-        let by_iface: Vec<LiveInterfaceMessage> = snap
-            .by_interface
-            .iter()
-            .map(|s| LiveInterfaceMessage {
-                interface: s.interface.clone(),
-                rx_mib: s.rx_mib_total,
-                tx_mib: s.tx_mib_total,
-                total_mib: s.total_mib_total,
-            })
-            .collect();
-        Some((snap.session_total, by_iface))
-    })()
-    .unwrap_or(((0.0, 0.0, 0.0), vec![]));
+fn bind(path: &Path) -> Result<UnixListener, Error> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if StdUnixStream::connect(path).is_ok() {
+        return Err(format!("already running (listening on {})", path.display()).into());
+    }
+    // Nothing answered, so any socket file is left over from a crash.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("cannot listen on {}: {e}", path.display()))?;
+    // Anyone may connect; `run_daemon` checks who they are.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(listener)
+}
 
-    let processes = (|| {
-        let snap = process_state.lock().ok()?;
-        Some(
-            snap.processes
-                .iter()
-                .map(|p| ProcessMessage {
-                    pid: p.pid,
-                    name: p.name.clone(),
-                    rx_mib: p.rx_mib,
-                    tx_mib: p.tx_mib,
-                    total_mib: p.total_mib,
-                })
-                .collect(),
-        )
-    })()
-    .unwrap_or_default();
+impl Server {
+    async fn serve(&self, mut stream: UnixStream, allowed: bool) -> io::Result<()> {
+        loop {
+            let len = stream.read_u32_le().await? as usize;
+            if len > MAX_REQUEST {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut buf = vec![0; len];
+            stream.read_exact(&mut buf).await?;
 
-    SnapshotMessage {
-        processes,
-        live_session,
-        live_by_interface,
+            let response = if allowed {
+                match serde_json::from_slice(&buf) {
+                    Ok(request) => self
+                        .answer(request)
+                        .await
+                        .unwrap_or_else(|e| Response::Error(e.to_string())),
+                    Err(_) => Response::Error("daemon is a different version, restart it".into()),
+                }
+            } else {
+                Response::Denied
+            };
+            stream.write_all(&encode(&response)?).await?;
+        }
+    }
+
+    fn may_read(&self, uid: u32) -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        uid == 0 || uid == unsafe { libc::geteuid() } || self.allowed_uids.contains(&uid)
+    }
+
+    async fn answer(&self, request: Request) -> Result<Response, sqlx::Error> {
+        Ok(match request {
+            Request::History => Response::History(db::history(&self.pool).await?),
+            Request::Processes { hours } => Response::Processes(
+                process_recorder::recent_processes(&self.pool, &self.pending, hours).await?,
+            ),
+        })
     }
 }
 
-async fn serve_client(
-    mut stream: tokio::net::UnixStream,
-    live_state: Arc<live::SharedLiveSnapshot>,
-    process_state: Arc<processes::SharedProcessSnapshot>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut interval = tokio::time::interval(Duration::from_millis(200));
-    loop {
-        interval.tick().await;
-        let msg = into_snapshot_message(&live_state, &process_state);
-        let json = serde_json::to_string(&msg)?;
-        let buf = json.as_bytes();
-        let len = buf.len() as u32;
-        // write_all returns an error when the client disconnects, which
-        // propagates via `?` and ends this per-client task.
-        stream.write_all(&len.to_le_bytes()).await?;
-        stream.write_all(buf).await?;
+fn encode(message: &impl Serialize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0; 4];
+    serde_json::to_writer(&mut buf, message)?;
+    let len = u32::try_from(buf.len() - 4).map_err(|_| io::ErrorKind::InvalidData)?;
+    buf[..4].copy_from_slice(&len.to_le_bytes());
+    Ok(buf)
+}
+
+// ---- Client ----
+
+/// A blocking connection to the daemon. Reconnects if the daemon restarts.
+pub struct Client {
+    path: PathBuf,
+    stream: Option<StdUnixStream>,
+}
+
+pub enum Connect {
+    Ready(Client),
+    /// A system daemon is running, but this user may not read from it.
+    Denied,
+    NotRunning,
+}
+
+impl Client {
+    /// Find a running daemon: the system-wide one, or else this user's own.
+    pub fn connect() -> Connect {
+        let mut denied = false;
+        let paths = [Some(PathBuf::from(SYSTEM_SOCKET)), user_socket_path()];
+        for path in paths.into_iter().flatten() {
+            let mut client = Client { path, stream: None };
+            match client.call(&Request::Processes { hours: 1 }) {
+                Ok(Response::Denied) => denied = true,
+                Ok(_) => return Connect::Ready(client),
+                Err(_) => {}
+            }
+        }
+        if denied {
+            Connect::Denied
+        } else {
+            Connect::NotRunning
+        }
+    }
+
+    pub fn history(&mut self) -> Result<db::History, Error> {
+        match self.call(&Request::History)? {
+            Response::History(history) => Ok(history),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn processes(&mut self, hours: u32) -> Result<Vec<db::ProcessPeriodRow>, Error> {
+        match self.call(&Request::Processes { hours })? {
+            Response::Processes(rows) => Ok(rows),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    fn call(&mut self, request: &Request) -> Result<Response, Error> {
+        if let Some(stream) = &mut self.stream {
+            if let Ok(response) = exchange(stream, request) {
+                return Ok(response);
+            }
+            // The daemon may have restarted: try once more on a new connection.
+            self.stream = None;
+        }
+        let mut stream = StdUnixStream::connect(&self.path).map_err(|_| "daemon not running")?;
+        stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+        stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+        let response =
+            exchange(&mut stream, request).map_err(|e| format!("daemon not responding: {e}"))?;
+        self.stream = Some(stream);
+        Ok(response)
     }
 }
 
-/// Try to connect to the daemon. If successful, spawns a task that reads snapshots and updates
-/// `live_state` and `process_state`, and returns true. Otherwise returns false.
-pub async fn try_connect_daemon(
-    live_state: live::SharedLiveSnapshot,
-    process_state: processes::SharedProcessSnapshot,
-) -> bool {
-    let path = match daemon_socket_path() {
-        Some(p) => p,
-        None => return false,
-    };
-    let stream = match tokio::net::UnixStream::connect(&path).await {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    tokio::spawn(async move {
-        let _ = client_read_loop(stream, live_state, process_state).await;
-    });
-    true
+fn exchange<T: DeserializeOwned>(stream: &mut StdUnixStream, request: &Request) -> io::Result<T> {
+    stream.write_all(&encode(request)?)?;
+    let mut len = [0; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_RESPONSE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut buf = vec![0; len];
+    stream.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
 }
 
-async fn client_read_loop(
-    mut stream: tokio::net::UnixStream,
-    live_state: live::SharedLiveSnapshot,
-    process_state: processes::SharedProcessSnapshot,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut len_buf = [0u8; 4];
-    loop {
-        stream.read_exact(&mut len_buf).await?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
-        let msg: SnapshotMessage = serde_json::from_slice(&buf)?;
-        apply_snapshot(&msg, &live_state, &process_state);
+fn unexpected(response: Response) -> Error {
+    match response {
+        Response::Denied => "daemon refused access".into(),
+        Response::Error(e) => e.into(),
+        _ => "unexpected reply from daemon".into(),
     }
 }
 
-fn apply_snapshot(
-    msg: &SnapshotMessage,
-    live_state: &live::SharedLiveSnapshot,
-    process_state: &processes::SharedProcessSnapshot,
-) {
-    if let Ok(mut guard) = live_state.lock() {
-        guard.session_total = msg.live_session;
-        guard.by_interface = msg
-            .live_by_interface
-            .iter()
-            .map(|s| live::InterfaceStats {
-                interface: s.interface.clone(),
-                rx_mib_total: s.rx_mib,
-                tx_mib_total: s.tx_mib,
-                total_mib_total: s.total_mib,
-            })
-            .collect();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serve one in-memory database on a temporary socket and return a client for it.
+    async fn start(allowed: bool, name: &str) -> (Client, PathBuf) {
+        let path = std::env::temp_dir().join(format!("ambr-{}-{name}.sock", std::process::id()));
+        let listener = bind(&path).unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::init_db(&pool).await.unwrap();
+        db::save_delta(&pool, "eth0", &1000, &2000).await.unwrap();
+        let pending = processes::PendingBytes::default();
+        pending
+            .lock()
+            .unwrap()
+            .insert("curl".into(), (1024 * 1024, 0));
+        let server = Server {
+            pool,
+            pending,
+            allowed_uids: vec![],
+        };
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = server.serve(stream, allowed).await;
+            }
+        });
+        let client = Client {
+            path: path.clone(),
+            stream: None,
+        };
+        (client, path)
     }
-    if let Ok(mut guard) = process_state.lock() {
-        guard.processes = msg
-            .processes
-            .iter()
-            .map(|p| processes::ProcessUsage {
-                pid: p.pid,
-                name: p.name.clone(),
-                // The wire carries MiB only; raw bytes are unused on the client
-                // (the client does not run a process recorder).
-                rx_bytes: 0,
-                tx_bytes: 0,
-                rx_mib: p.rx_mib,
-                tx_mib: p.tx_mib,
-                total_mib: p.total_mib,
-            })
-            .collect();
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_reads_history_and_unsaved_processes() {
+        let (mut client, path) = start(true, "read").await;
+        let rows = tokio::task::spawn_blocking(move || {
+            assert_eq!(client.history().unwrap().hourly.len(), 1);
+            client.processes(24).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows[0].name, "curl");
+        assert_eq!(rows[0].rx_mib, 1.0);
+        // A second daemon must not take over a live socket.
+        assert!(bind(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_reports_denied() {
+        let (mut client, path) = start(false, "denied").await;
+        let result = tokio::task::spawn_blocking(move || client.processes(1)).await;
+        assert_eq!(
+            result.unwrap().unwrap_err().to_string(),
+            "daemon refused access"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_listed_users_may_read() {
+        let server = Server {
+            pool: sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
+            pending: Default::default(),
+            allowed_uids: vec![4_000_001],
+        };
+        assert!(server.may_read(0));
+        assert!(server.may_read(4_000_001));
+        assert!(!server.may_read(4_000_002));
     }
 }

@@ -1,16 +1,16 @@
 use super::capture::{self, port_key, PortMap, Proto, SocketResolver};
-use super::{ProcessSnapshot, SharedProcessSnapshot};
+use super::PendingBytes;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
-pub fn spawn_process_sampler(interval: Duration) -> SharedProcessSnapshot {
-    let snapshot: SharedProcessSnapshot = Arc::new(Mutex::new(ProcessSnapshot::default()));
-    capture::spawn(Arc::clone(&snapshot), interval, LsofResolver);
-    snapshot
+pub fn spawn_process_sampler(interval: Duration) -> PendingBytes {
+    let pending = PendingBytes::default();
+    capture::spawn(Arc::clone(&pending), interval, LsofResolver);
+    pending
 }
 
 struct LsofResolver;
@@ -75,7 +75,7 @@ fn parse_lsof_output(text: &str, proto: Proto, map: &mut PortMap) {
                     if let Some((local, remote)) = parse_lsof_address(&value) {
                         let name = current_name.clone().unwrap_or_else(|| pid.to_string());
                         let key = port_key(proto, local.into(), remote.into());
-                        map.entry(key).or_insert((pid, name));
+                        map.entry(key).or_insert(name);
                     }
                 }
             }

@@ -1,9 +1,6 @@
-use ambr::{db, live};
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crate::source::Source;
+use ambr::{db, live::LiveCounter};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::{
     prelude::*,
     style::{Modifier, Style},
@@ -11,7 +8,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, Tabs, Wrap},
 };
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Networking-style palette: dark base, cyan (in/rx), green (out/tx), amber (total)
 mod theme {
@@ -28,204 +25,121 @@ mod theme {
     pub const HINT: Color = Color::Rgb(0x8b, 0x94, 0x9f);
 }
 
-pub struct App {
-    pub tab: usize,
-    pub hourly: Vec<db::PeriodRow>,
-    pub daily: Vec<db::PeriodRow>,
-    pub weekly: Vec<db::PeriodRow>,
-    pub monthly: Vec<db::PeriodRow>,
+struct App {
+    tab: usize,
+    source: Source,
+    /// Set when the last request for data failed.
+    error: Option<String>,
+    history: db::History,
     // Live tab: totals since this ambr session started.
-    pub live_session: (f64, f64, f64),
-    pub live_by_interface: Vec<db::LiveInterfaceRow>,
+    live: LiveCounter,
     // Process History tab: per-process totals for the selected window.
-    pub process_history: Vec<db::ProcessPeriodRow>,
-    pub process_range: usize,
+    process_history: Vec<db::ProcessPeriodRow>,
+    process_range: usize,
 }
 
-const PROCESS_RANGES: [(&str, &str); 5] = [
-    ("1h", "-1 hours"),
-    ("24h", "-24 hours"),
-    ("7d", "-7 days"),
-    ("30d", "-30 days"),
-    ("90d", "-90 days"),
+const PROCESS_RANGES: [(&str, u32); 5] = [
+    ("1h", 1),
+    ("24h", 24),
+    ("7d", 7 * 24),
+    ("30d", 30 * 24),
+    ("90d", 90 * 24),
 ];
 
+const LIVE_TAB: usize = 0;
+const PROCESS_TAB: usize = 5;
+const HELP_TAB: usize = 6;
+const TAB_COUNT: usize = 7;
+
 impl App {
-    pub fn new() -> Self {
-        Self {
-            tab: 0,
-            hourly: Vec::new(),
-            daily: Vec::new(),
-            weekly: Vec::new(),
-            monthly: Vec::new(),
-            live_session: (0.0, 0.0, 0.0),
-            live_by_interface: Vec::new(),
-            process_history: Vec::new(),
-            process_range: 0,
-        }
+    fn show_tab(&mut self, tab: usize) {
+        self.tab = tab;
+        self.refresh();
     }
 
-    pub fn refresh_history(&mut self, pool: &sqlx::SqlitePool, rt: &tokio::runtime::Handle) {
-        let p = pool.clone();
-        if let Ok(v) = rt.block_on(async move { db::usage_by_hour(&p, 24).await }) {
-            self.hourly = v;
-        }
-        let p = pool.clone();
-        if let Ok(v) = rt.block_on(async move { db::usage_by_day(&p, 31).await }) {
-            self.daily = v;
-        }
-        let p = pool.clone();
-        if let Ok(v) = rt.block_on(async move { db::usage_by_week(&p, 12).await }) {
-            self.weekly = v;
-        }
-        let p = pool.clone();
-        if let Ok(v) = rt.block_on(async move { db::usage_by_month(&p, 12).await }) {
-            self.monthly = v;
-        }
-    }
-
-    pub fn refresh_live(&mut self, live_state: &live::SharedLiveSnapshot) {
-        if let Ok(snapshot) = live_state.lock() {
-            self.live_session = snapshot.session_total;
-            self.live_by_interface = snapshot
-                .by_interface
-                .iter()
-                .map(|s| db::LiveInterfaceRow {
-                    interface: s.interface.clone(),
-                    rx_mib: s.rx_mib_total,
-                    tx_mib: s.tx_mib_total,
-                    total_mib: s.total_mib_total,
-                })
-                .collect();
-        }
-    }
-
-    pub fn refresh_process_history(
-        &mut self,
-        pool: &sqlx::SqlitePool,
-        rt: &tokio::runtime::Handle,
-    ) {
-        let since = PROCESS_RANGES[self.process_range].1;
-        let p = pool.clone();
-        if let Ok(v) = rt.block_on(async move { db::process_usage_since(&p, since).await }) {
-            self.process_history = v;
-        }
+    /// Reload the data behind the current tab.
+    fn refresh(&mut self) {
+        let result = match self.tab {
+            LIVE_TAB => {
+                self.live.refresh();
+                return;
+            }
+            PROCESS_TAB => self
+                .source
+                .processes(PROCESS_RANGES[self.process_range].1)
+                .map(|rows| self.process_history = rows),
+            HELP_TAB => return,
+            _ => self.source.history().map(|h| self.history = h),
+        };
+        self.error = result.err().map(|e| e.to_string());
     }
 }
 
-pub fn run_tui(
-    pool: &sqlx::SqlitePool,
-    rt: tokio::runtime::Handle,
-    live_state: live::SharedLiveSnapshot,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    enable_raw_mode()?;
-    let mut terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
+/// Run the interface until the user quits. Returns the source so it can be shut down.
+pub fn run_tui(source: Source) -> io::Result<Source> {
+    let mut app = App {
+        tab: LIVE_TAB,
+        source,
+        error: None,
+        history: db::History::default(),
+        live: LiveCounter::new(),
+        process_history: Vec::new(),
+        process_range: 0,
+    };
+    // `ratatui::init` also restores the terminal if we panic.
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app);
+    ratatui::restore();
+    result.map(|()| app.source)
+}
 
-    const LIVE_TAB_REFRESH: Duration = Duration::from_millis(200); // real-time when on Live tab
-    const LIVE_BACKGROUND_REFRESH: Duration = Duration::from_secs(1); // when on other tabs
-
-    let mut app = App::new();
-    app.refresh_history(pool, &rt);
-    app.refresh_live(&live_state);
-    app.refresh_process_history(pool, &rt);
-    let mut last_live_refresh = Instant::now();
-
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
-        terminal.draw(|f| ui(f, &app))?;
+        terminal.draw(|f| ui(f, app))?;
 
-        // Live section (including by-interface): every 200ms on Live tab, every 1s otherwise
-        let live_interval = if app.tab == 0 {
-            LIVE_TAB_REFRESH
+        // Only the Live tab changes quickly. Elsewhere, sleep until a key is pressed.
+        let refresh_after = if app.tab == LIVE_TAB {
+            Duration::from_millis(200)
         } else {
-            LIVE_BACKGROUND_REFRESH
+            Duration::from_secs(60)
         };
-        if last_live_refresh.elapsed() >= live_interval {
-            app.refresh_live(&live_state);
-            last_live_refresh = Instant::now();
+        if !event::poll(refresh_after)? {
+            app.refresh();
+            continue;
         }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+            KeyCode::Right | KeyCode::Tab => app.show_tab((app.tab + 1) % TAB_COUNT),
+            KeyCode::Left => app.show_tab((app.tab + TAB_COUNT - 1) % TAB_COUNT),
 
-        if event::poll(Duration::from_millis(200))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
+            // Direct tab hotkeys
+            KeyCode::Char('l' | 'L') => app.show_tab(LIVE_TAB),
+            KeyCode::Char('h' | 'H') => app.show_tab(1),
+            KeyCode::Char('d' | 'D') => app.show_tab(2),
+            KeyCode::Char('w' | 'W') => app.show_tab(3),
+            KeyCode::Char('m' | 'M') => app.show_tab(4),
+            KeyCode::Char('p' | 'P') => app.show_tab(PROCESS_TAB),
+            KeyCode::Char('?') => app.show_tab(HELP_TAB),
 
-                    // Next/previous tab
-                    KeyCode::Right | KeyCode::Tab => {
-                        app.tab = (app.tab + 1) % 7;
-                        match app.tab {
-                            0 => app.refresh_live(&live_state),
-                            1..=4 => app.refresh_history(pool, &rt),
-                            5 => app.refresh_process_history(pool, &rt),
-                            6 => {}
-                            _ => {}
-                        }
-                    }
-                    KeyCode::Left => {
-                        app.tab = app.tab.checked_sub(1).unwrap_or(6);
-                        match app.tab {
-                            0 => app.refresh_live(&live_state),
-                            1..=4 => app.refresh_history(pool, &rt),
-                            5 => app.refresh_process_history(pool, &rt),
-                            6 => {}
-                            _ => {}
-                        }
-                    }
-
-                    // Direct tab hotkeys
-                    KeyCode::Char('l') | KeyCode::Char('L') => {
-                        app.tab = 0; // Live
-                        app.refresh_live(&live_state);
-                    }
-                    KeyCode::Char('h') | KeyCode::Char('H') => {
-                        app.tab = 1; // Hourly
-                        app.refresh_history(pool, &rt);
-                    }
-                    KeyCode::Char('d') | KeyCode::Char('D') => {
-                        app.tab = 2; // Daily
-                        app.refresh_history(pool, &rt);
-                    }
-                    KeyCode::Char('w') | KeyCode::Char('W') => {
-                        app.tab = 3; // Weekly
-                        app.refresh_history(pool, &rt);
-                    }
-                    KeyCode::Char('m') | KeyCode::Char('M') => {
-                        app.tab = 4; // Monthly
-                        app.refresh_history(pool, &rt);
-                    }
-                    KeyCode::Char('p') | KeyCode::Char('P') => {
-                        app.tab = 5; // Process History
-                        app.refresh_process_history(pool, &rt);
-                    }
-                    KeyCode::Char('?') => {
-                        app.tab = 6; // Help
-                    }
-
-                    // Process History: cycle time range
-                    KeyCode::Down if app.tab == 5 => {
-                        app.process_range = (app.process_range + 1) % PROCESS_RANGES.len();
-                        app.refresh_process_history(pool, &rt);
-                    }
-                    KeyCode::Up if app.tab == 5 => {
-                        app.process_range =
-                            (app.process_range + PROCESS_RANGES.len() - 1) % PROCESS_RANGES.len();
-                        app.refresh_process_history(pool, &rt);
-                    }
-                    KeyCode::Down | KeyCode::Up => {}
-                    _ => {}
-                }
+            // Process History: cycle time range
+            KeyCode::Down if app.tab == PROCESS_TAB => {
+                app.process_range = (app.process_range + 1) % PROCESS_RANGES.len();
+                app.refresh();
             }
+            KeyCode::Up if app.tab == PROCESS_TAB => {
+                app.process_range =
+                    (app.process_range + PROCESS_RANGES.len() - 1) % PROCESS_RANGES.len();
+                app.refresh();
+            }
+            _ => {}
         }
     }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
 }
 
 fn ui(frame: &mut Frame, app: &App) {
@@ -276,10 +190,10 @@ fn ui(frame: &mut Frame, app: &App) {
     let inner = chunks[1];
     match app.tab {
         0 => render_live(frame, inner, app),
-        1 => render_table(frame, inner, &app.hourly, " Hourly (MiB) "),
-        2 => render_table(frame, inner, &app.daily, " Daily (MiB) "),
-        3 => render_table(frame, inner, &app.weekly, " Weekly (MiB) "),
-        4 => render_table(frame, inner, &app.monthly, " Monthly (MiB) "),
+        1 => render_table(frame, inner, &app.history.hourly, " Hourly (MiB) "),
+        2 => render_table(frame, inner, &app.history.daily, " Daily (MiB) "),
+        3 => render_table(frame, inner, &app.history.weekly, " Weekly (MiB) "),
+        4 => render_table(frame, inner, &app.history.monthly, " Monthly (MiB) "),
         5 => render_process_history(frame, inner, app),
         6 => render_help_tab(frame, inner),
         _ => {}
@@ -290,10 +204,25 @@ fn ui(frame: &mut Frame, app: &App) {
         Style::default().fg(theme::HINT),
     )));
     frame.render_widget(hint, chunks[2]);
+
+    let (status, color) = match &app.error {
+        Some(e) => (format!("{e} "), theme::TOTAL),
+        None => (format!("{} ", app.source.label()), theme::HINT),
+    };
+    let width = (status.chars().count() as u16).min(chunks[2].width);
+    let corner = Rect {
+        x: chunks[2].right() - width,
+        width,
+        ..chunks[2]
+    };
+    frame.render_widget(
+        Paragraph::new(status).style(Style::default().fg(color)),
+        corner,
+    );
 }
 
 fn render_live(frame: &mut Frame, area: Rect, app: &App) {
-    let (rxs, txs, totals) = app.live_session;
+    let (rxs, txs, totals) = app.live.total_mib();
 
     let lines = vec![
         Line::from(""),
@@ -368,8 +297,9 @@ fn render_live(frame: &mut Frame, area: Rect, app: &App) {
             )),
         ]);
         let table_rows: Vec<Row> = app
-            .live_by_interface
-            .iter()
+            .live
+            .by_interface()
+            .into_iter()
             .enumerate()
             .map(|(i, r)| {
                 let bg = if i % 2 == 1 {
@@ -469,9 +399,10 @@ fn render_process_history(frame: &mut Frame, area: Rect, app: &App) {
              On Windows that needs Npcap and a build with the `npcap` feature."
         } else {
             "No per-process network data for this window yet.\n\n\
-             ambr attributes traffic to processes by watching sockets and packets;\n\
-             you may need to run it with sufficient permissions\n\
-             (e.g. as root or with raw socket capabilities)."
+             Tracking processes needs elevated permissions. On Linux, install the\n\
+             background service once, then run ambr as your normal user:\n\n\
+             \u{20}   sudo ambr service install\n\n\
+             Elsewhere, run ambr with sudo."
         };
         frame.render_widget(
             Paragraph::new(text).style(Style::default().fg(theme::HINT).bg(theme::BG)),

@@ -6,16 +6,15 @@
 
 use aya::maps::{MapData, PerCpuHashMap};
 use aya::programs::KProbe;
-use aya::{include_bytes_aligned, Ebpf, Pod};
+use aya::{include_bytes_aligned, Ebpf, EbpfLoader, Pod};
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::processes::{ByteCounts, ProcessUsage, SharedProcessSnapshot};
+use crate::processes::{add_counts, ByteCounts, PendingBytes};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-const MIB: f64 = 1024.0 * 1024.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -45,7 +44,7 @@ unsafe impl Pod for Bytes {}
 /// Start the eBPF sampler in a dedicated thread.
 ///
 /// Returns an error if the eBPF object can't be loaded/attached (permissions, missing kernel symbols, etc).
-pub fn spawn_ebpf_process_sampler(snapshot: SharedProcessSnapshot) -> Result<(), Error> {
+pub fn spawn_ebpf_process_sampler(pending: PendingBytes) -> Result<(), Error> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
     std::thread::spawn(move || {
@@ -65,7 +64,13 @@ pub fn spawn_ebpf_process_sampler(snapshot: SharedProcessSnapshot) -> Result<(),
                 // If the caller stopped waiting it has fallen back to packet capture,
                 // and running both would count everything twice.
                 if ready_tx.send(Ok(())).is_ok() {
-                    poll(map, snapshot);
+                    // Loading briefly needs a few MB. Return it, since this may run for months.
+                    #[cfg(target_env = "gnu")]
+                    // SAFETY: malloc_trim only releases memory the allocator has free.
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                    poll(map, pending);
                 }
             }
             Err(e) => {
@@ -81,7 +86,11 @@ pub fn spawn_ebpf_process_sampler(snapshot: SharedProcessSnapshot) -> Result<(),
 }
 
 fn load() -> Result<Ebpf, Error> {
-    let mut bpf = Ebpf::load(include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ambr")))
+    // By default the loader parses the type information of the whole kernel, which takes
+    // about 20 MB and is only needed by programs that adapt to struct layouts.
+    let mut bpf = EbpfLoader::new()
+        .btf(None)
+        .load(include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ambr")))
         .map_err(|e| format!("failed to load eBPF object: {e}"))?;
     // Return probes go first: a return without a recorded entry is ignored.
     attach(&mut bpf, "ambr_send_ret", &SEND_FUNCTIONS)?;
@@ -111,7 +120,7 @@ fn attach(bpf: &mut Ebpf, name: &str, functions: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
-fn poll(mut map: PerCpuHashMap<&mut MapData, Key, Bytes>, snapshot: SharedProcessSnapshot) {
+fn poll(mut map: PerCpuHashMap<&mut MapData, Key, Bytes>, pending: PendingBytes) {
     let mut counts = Counts::default();
     let mut last_prune = Instant::now();
     loop {
@@ -127,7 +136,7 @@ fn poll(mut map: PerCpuHashMap<&mut MapData, Key, Bytes>, snapshot: SharedProces
                 (key, sum)
             })
             .collect();
-        let pending = counts.update(entries, process_name);
+        let new = counts.update(entries, process_name);
 
         if last_prune.elapsed() >= PRUNE_INTERVAL {
             for key in counts.prune(|pid| process_name(pid).is_some()) {
@@ -136,10 +145,10 @@ fn poll(mut map: PerCpuHashMap<&mut MapData, Key, Bytes>, snapshot: SharedProces
             last_prune = Instant::now();
         }
 
-        let processes = counts.processes();
-        if let Ok(mut guard) = snapshot.lock() {
-            guard.processes = processes;
-            guard.add_pending(pending);
+        if !new.is_empty() {
+            if let Ok(mut guard) = pending.lock() {
+                add_counts(&mut guard, new);
+            }
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -161,7 +170,6 @@ struct Seen {
 #[derive(Default)]
 struct Counts {
     seen: HashMap<Key, Seen>,
-    totals: HashMap<u32, (Bytes, String)>,
 }
 
 impl Counts {
@@ -189,17 +197,6 @@ impl Counts {
                 .or_else(|| self.seen.get(&key).map(|s| s.name.clone()))
                 .unwrap_or_else(|| comm_to_string(&key.comm));
 
-            let total = self
-                .totals
-                .entry(key.pid)
-                .or_insert_with(|| (Bytes::default(), name.clone()));
-            if total.1 != name {
-                // The PID now belongs to a different program.
-                *total = (Bytes::default(), name.clone());
-            }
-            total.0.rx += rx;
-            total.0.tx += tx;
-
             let entry = new.entry(name.clone()).or_default();
             entry.0 += rx;
             entry.1 += tx;
@@ -225,32 +222,7 @@ impl Counts {
             }
             !remove
         });
-        for key in &dead {
-            self.totals.remove(&key.pid);
-        }
         dead
-    }
-
-    fn processes(&self) -> Vec<ProcessUsage> {
-        let mut processes: Vec<ProcessUsage> = self
-            .totals
-            .iter()
-            .map(|(pid, (bytes, name))| {
-                let rx_mib = bytes.rx as f64 / MIB;
-                let tx_mib = bytes.tx as f64 / MIB;
-                ProcessUsage {
-                    pid: *pid as i32,
-                    name: name.clone(),
-                    rx_bytes: bytes.rx,
-                    tx_bytes: bytes.tx,
-                    rx_mib,
-                    tx_mib,
-                    total_mib: rx_mib + tx_mib,
-                }
-            })
-            .collect();
-        processes.sort_by(|a, b| b.total_mib.total_cmp(&a.total_mib));
-        processes
     }
 }
 
@@ -300,6 +272,6 @@ mod tests {
 
         assert!(c.prune(|_| false).is_empty()); // changed since the last prune
         assert_eq!(c.prune(|_| false).len(), 2);
-        assert!(c.processes().is_empty());
+        assert!(c.seen.is_empty());
     }
 }

@@ -51,6 +51,7 @@ The database is stored in a fixed location so you can run `ambr` from any direct
 - **Linux:** `~/.local/share/ambr/ambr.db` (or `$XDG_DATA_HOME/ambr/ambr.db` if set)
 - **macOS:** `~/Library/Application Support/ambr/ambr.db`
 - **Windows:** `%LOCALAPPDATA%\ambr\ambr.db`
+- **Service, or ambr run as root:** `/var/lib/ambr/ambr.db` (macOS: `/Library/Application Support/ambr/ambr.db`)
 
 ### Install to PATH (optional)
 
@@ -83,17 +84,29 @@ ambr.exe       # Windows (in PowerShell or cmd)
 
 You can run `ambr` from any directory; the database is stored in your user data directory (see Installation).
 
-### Daemon mode (Linux)
+### Record all the time (Linux)
 
-You can run ambr as a background daemon so it keeps recording and serving data even when the TUI is closed:
+Without a daemon, ambr records only while it is open, and seeing traffic per process needs root. Install the background service once to fix both:
 
 ```bash
-ambr daemon
+sudo ./ambr service install
 ```
 
-The daemon listens on a Unix socket (`$XDG_RUNTIME_DIR/ambr/ambr.sock` or `~/.local/share/ambr/ambr.sock`). When you run `ambr` (no arguments), it will try to connect to that socket first. If the daemon is running, the TUI will show live and process data from the daemon; otherwise it runs in standalone mode (recorder + samplers in the same process).
+Then run `ambr` as your normal user. The status bar shows `daemon` when it is connected.
 
-To run the daemon as a system service, see `contrib/ambr-daemon.service`.
+The command copies ambr to `/usr/local/bin`, starts a systemd service with only the privileges it needs, and copies any history you already have. Data is kept in `/var/lib/ambr`.
+
+Usage history is private, so only root and the user who ran `sudo` can read it. To give another user access, have them run the same command. To update, run it again from the new version.
+
+`sudo ambr service uninstall` removes the service and keeps your history.
+
+### Daemon mode without systemd (macOS and Linux)
+
+```bash
+sudo ambr daemon --allow-uid "$(id -u)"
+```
+
+Run without `sudo`, the daemon records interfaces only, and serves just the user running it.
 
 ### Key bindings
 
@@ -120,7 +133,7 @@ The recorder runs in the background and writes new samples every **10 seconds**.
 
 - **Database path** – Stored in the user data directory (`~/.local/share/ambr/` on Linux, `~/Library/Application Support/ambr/` on macOS, `%LOCALAPPDATA%\ambr\` on Windows). The app creates the directory on first run.
 - **Recording interval** – 10 seconds (hardcoded in `src/main.rs`).
-- **Live refresh** – 200 ms on the Live tab, 1 second when another tab is selected.
+- **Refresh** – every 200 ms on the Live tab; other tabs reload when opened and once a minute.
 
 ---
 
@@ -145,7 +158,7 @@ cargo build --release --features ebpf
 To run the eBPF-based sampler you typically need **root** (or capabilities that allow loading/attaching BPF programs). A common starting point is:
 
 ```bash
-sudo ./target/release/ambr daemon
+sudo ./target/release/ambr service install
 ```
 
 The daemon and client work without eBPF; the current Linux process view uses `/proc` + raw packet capture. When `ebpf` is enabled, the daemon will try to use eBPF first and fall back automatically if eBPF can’t attach.
@@ -207,22 +220,23 @@ cargo clippy
 
 ```
 ambr/
-├── Cargo.toml
 ├── src/
-│   ├── lib.rs       # Library: db + recorder
-│   ├── main.rs      # Binary: TUI, key handling, theme
-│   ├── db.rs        # SQLite schema, save_delta, usage_by_*, recent_*
-│   └── recorder.rs  # Background task: sysinfo → deltas → db
+│   ├── main.rs              # Command line
+│   ├── tui.rs               # Interface
+│   ├── source.rs            # Where the TUI gets data: a daemon, or its own recorder
+│   ├── daemon.rs            # Daemon, and the client that talks to it
+│   ├── service.rs           # systemd service install/uninstall
+│   ├── live.rs              # Interface counters for the Live tab
+│   ├── recorder.rs          # Interface counters → database, every 10s
+│   ├── processes/           # Per-process byte counting (packet capture, per OS)
+│   ├── ebpf.rs              # Per-process byte counting (eBPF)
+│   ├── process_recorder.rs  # Per-process counts → database, every 60s
+│   └── db.rs                # SQLite schema and queries
+├── ambr-ebpf/               # Kernel side of the eBPF counter
+├── contrib/ambr.service     # systemd unit
 ├── tests/
-│   └── tests.rs     # Integration tests (in-memory SQLite)
-└── scripts/         # Build scripts for release artifacts
+└── scripts/                 # Build scripts for release artifacts
 ```
-
-- **`db`** – Schema (`traffic`: interface, rx_bytes, tx_bytes, timestamp), inserts, and queries for live and aggregated usage.
-- **`recorder`** – Reads network interfaces via `sysinfo`, computes deltas, calls `db::save_delta` every 10s.
-- **`main`** – Connects to DB, spawns recorder, runs TUI; draws tabs and tables with `ratatui`/`crossterm`.
-
----
 
 ## Tech stack
 

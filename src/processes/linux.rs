@@ -1,5 +1,5 @@
 use super::capture::{self, port_key, PortMap, Proto, SocketResolver};
-use super::{ProcessSnapshot, SharedProcessSnapshot};
+use super::PendingBytes;
 #[cfg(feature = "ebpf")]
 use crate::ebpf;
 use procfs::{
@@ -8,30 +8,30 @@ use procfs::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 const INODE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
-pub fn spawn_process_sampler(interval: Duration) -> SharedProcessSnapshot {
-    let snapshot: SharedProcessSnapshot = Arc::new(Mutex::new(ProcessSnapshot::default()));
+pub fn spawn_process_sampler(interval: Duration) -> PendingBytes {
+    let pending = PendingBytes::default();
 
     #[cfg(feature = "ebpf")]
-    if let Err(e) = ebpf::spawn_ebpf_process_sampler(Arc::clone(&snapshot)) {
+    if let Err(e) = ebpf::spawn_ebpf_process_sampler(Arc::clone(&pending)) {
         eprintln!("ambr: eBPF sampler unavailable, falling back to packet capture: {e}");
     } else {
-        return snapshot;
+        return pending;
     }
 
-    capture::spawn(Arc::clone(&snapshot), interval, ProcfsResolver::default());
-    snapshot
+    capture::spawn(Arc::clone(&pending), interval, ProcfsResolver::default());
+    pending
 }
 
 /// Maps sockets to processes through `/proc/net/*` and `/proc/[pid]/fd`.
 #[derive(Default)]
 struct ProcfsResolver {
-    inodes: HashMap<u64, (i32, String)>,
+    inodes: HashMap<u64, String>,
     /// Socket inodes the last scan could not place (e.g. other users' processes).
     unknown: HashSet<u64>,
     last_scan: Option<Instant>,
@@ -90,8 +90,8 @@ fn read_sockets() -> Vec<(capture::PortKey, u64)> {
     out
 }
 
-fn build_inode_map() -> procfs::ProcResult<HashMap<u64, (i32, String)>> {
-    let mut inode_map: HashMap<u64, (i32, String)> = HashMap::new();
+fn build_inode_map() -> procfs::ProcResult<HashMap<u64, String>> {
+    let mut inode_map: HashMap<u64, String> = HashMap::new();
 
     for proc_res in all_processes()? {
         let process = match proc_res {
@@ -108,7 +108,7 @@ fn build_inode_map() -> procfs::ProcResult<HashMap<u64, (i32, String)>> {
         };
         for fd in fds.flatten() {
             if let FDTarget::Socket(inode) = fd.target {
-                inode_map.insert(inode, (stat.pid, stat.comm.clone()));
+                inode_map.insert(inode, stat.comm.clone());
             }
         }
     }

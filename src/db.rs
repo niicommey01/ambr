@@ -1,4 +1,24 @@
-use sqlx::{sqlite::SqlitePool, FromRow};
+use serde::{Deserialize, Serialize};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
+    FromRow,
+};
+use std::path::Path;
+
+/// Open the database at `path`, creating it if needed.
+pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    // Each connection costs a thread and a page cache, and one is enough here.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true),
+        )
+        .await?;
+    init_db(&pool).await?;
+    Ok(pool)
+}
 
 pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("PRAGMA journal_mode = WAL")
@@ -55,7 +75,7 @@ struct AggRow {
     tx: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeriodRow {
     pub period: String,
     pub rx_mib: f64,
@@ -161,6 +181,24 @@ pub async fn usage_by_month(pool: &SqlitePool, limit: u32) -> Result<Vec<PeriodR
     let out = rows.into_iter().map(agg_to_period).collect();
 
     Ok(out)
+}
+
+/// Rows for all the history tabs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct History {
+    pub hourly: Vec<PeriodRow>,
+    pub daily: Vec<PeriodRow>,
+    pub weekly: Vec<PeriodRow>,
+    pub monthly: Vec<PeriodRow>,
+}
+
+pub async fn history(pool: &SqlitePool) -> Result<History, sqlx::Error> {
+    Ok(History {
+        hourly: usage_by_hour(pool, 24).await?,
+        daily: usage_by_day(pool, 31).await?,
+        weekly: usage_by_week(pool, 12).await?,
+        monthly: usage_by_month(pool, 12).await?,
+    })
 }
 
 // ---- Live tab: recent usage (totals and per-interface) ----
@@ -281,7 +319,7 @@ pub async fn prune_process_history(pool: &SqlitePool) -> Result<(), sqlx::Error>
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessPeriodRow {
     pub name: String,
     pub rx_mib: f64,

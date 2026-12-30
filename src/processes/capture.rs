@@ -3,7 +3,7 @@
 //! Packets are matched to processes by address and port. How sockets map to processes
 //! is platform-specific and supplied by a [`SocketResolver`].
 
-use super::{ByteCounts, ProcessUsage, SharedProcessSnapshot, MIB, UNATTRIBUTED};
+use super::{add_counts, ByteCounts, PendingBytes, UNATTRIBUTED};
 use pnet::datalink::{self, Channel, Config};
 use pnet::packet::{
     ethernet::{EtherTypes, EthernetPacket},
@@ -32,7 +32,6 @@ const INTERFACE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const UNRESOLVED_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds memory if something (e.g. a port scan) creates endless unowned flows.
 const MAX_UNRESOLVED_FLOWS: usize = 4096;
-const MAX_IDLE_PIDS: usize = 1024;
 
 const ANY_V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 const ANY_V6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
@@ -45,7 +44,8 @@ pub(super) enum Proto {
 
 /// Protocol, local address and port, remote address and port.
 pub(super) type PortKey = (Proto, IpAddr, u16, IpAddr, u16);
-pub(super) type PortMap = HashMap<PortKey, (i32, String)>;
+/// Process name by socket.
+pub(super) type PortMap = HashMap<PortKey, String>;
 
 pub(super) trait SocketResolver: Send + 'static {
     /// Shortest time to leave between calls to [`resolve`](Self::resolve). Processes
@@ -80,24 +80,19 @@ struct Unresolved {
     since: Instant,
 }
 
-pub(super) fn spawn(
-    snapshot: SharedProcessSnapshot,
-    interval: Duration,
-    resolver: impl SocketResolver,
-) {
+pub(super) fn spawn(pending: PendingBytes, interval: Duration, resolver: impl SocketResolver) {
     let (tx, rx) = mpsc::channel::<PacketRecord>();
-    thread::spawn(move || run_aggregator(rx, snapshot, interval, resolver));
+    thread::spawn(move || run_aggregator(rx, pending, interval, resolver));
     thread::spawn(move || watch_interfaces(tx));
 }
 
 #[derive(Default)]
 struct Attributor {
     port_map: PortMap,
-    totals: HashMap<i32, (u64, u64, String)>,
     unresolved: HashMap<PortKey, Unresolved>,
     /// Whether a flow was added to `unresolved` since the last refresh.
     new_unresolved: bool,
-    /// Counts not yet handed to the shared snapshot.
+    /// Counts not yet handed to the recorder.
     pending: ByteCounts,
 }
 
@@ -108,8 +103,8 @@ impl Attributor {
         } else {
             (rec.bytes, 0)
         };
-        if let Some((pid, name)) = lookup(&self.port_map, &rec.key).cloned() {
-            self.credit(pid, name, rx, tx);
+        if let Some(name) = lookup(&self.port_map, &rec.key).cloned() {
+            self.add_pending(name, rx, tx);
         } else if self.unresolved.len() < MAX_UNRESOLVED_FLOWS
             || self.unresolved.contains_key(&rec.key)
         {
@@ -133,30 +128,14 @@ impl Attributor {
         self.port_map = port_map;
         self.new_unresolved = false;
         for (key, flow) in std::mem::take(&mut self.unresolved) {
-            if let Some((pid, name)) = lookup(&self.port_map, &key).cloned() {
-                self.credit(pid, name, flow.rx, flow.tx);
+            if let Some(name) = lookup(&self.port_map, &key).cloned() {
+                self.add_pending(name, flow.rx, flow.tx);
             } else if now.duration_since(flow.since) >= UNRESOLVED_TIMEOUT {
                 self.add_pending(UNATTRIBUTED.to_string(), flow.rx, flow.tx);
             } else {
                 self.unresolved.insert(key, flow);
             }
         }
-        if self.totals.len() > MAX_IDLE_PIDS {
-            let live: std::collections::HashSet<i32> =
-                self.port_map.values().map(|(pid, _)| *pid).collect();
-            self.totals.retain(|pid, _| live.contains(pid));
-        }
-    }
-
-    fn credit(&mut self, pid: i32, name: String, rx: u64, tx: u64) {
-        let entry = self.totals.entry(pid).or_insert((0, 0, name.clone()));
-        if entry.2 != name {
-            // The PID now belongs to a different program.
-            *entry = (0, 0, name.clone());
-        }
-        entry.0 += rx;
-        entry.1 += tx;
-        self.add_pending(name, rx, tx);
     }
 
     fn add_pending(&mut self, name: String, rx: u64, tx: u64) {
@@ -165,43 +144,26 @@ impl Attributor {
         entry.1 += tx;
     }
 
-    fn publish(&mut self, snapshot: &SharedProcessSnapshot) {
-        let mut processes: Vec<ProcessUsage> = self
-            .totals
-            .iter()
-            .map(|(pid, (rx, tx, name))| {
-                let rx_mib = *rx as f64 / MIB;
-                let tx_mib = *tx as f64 / MIB;
-                ProcessUsage {
-                    pid: *pid,
-                    name: name.clone(),
-                    rx_bytes: *rx,
-                    tx_bytes: *tx,
-                    rx_mib,
-                    tx_mib,
-                    total_mib: rx_mib + tx_mib,
-                }
-            })
-            .collect();
-        processes.sort_by(|a, b| b.total_mib.total_cmp(&a.total_mib));
-
-        if let Ok(mut guard) = snapshot.lock() {
-            guard.processes = processes;
-            guard.add_pending(std::mem::take(&mut self.pending));
+    fn publish(&mut self, shared: &PendingBytes) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = shared.lock() {
+            add_counts(&mut guard, std::mem::take(&mut self.pending));
         }
     }
 }
 
 fn run_aggregator<R: SocketResolver>(
     rx: mpsc::Receiver<PacketRecord>,
-    snapshot: SharedProcessSnapshot,
-    snapshot_interval: Duration,
+    pending: PendingBytes,
+    publish_interval: Duration,
     mut resolver: R,
 ) {
     let mut state = Attributor::default();
     state.update_ports(resolver.resolve(), Instant::now());
     let mut last_refresh = Instant::now();
-    let mut last_snapshot = Instant::now();
+    let mut last_publish = Instant::now();
     let mut traffic_since_refresh = false;
 
     loop {
@@ -230,14 +192,14 @@ fn run_aggregator<R: SocketResolver>(
             traffic_since_refresh = false;
         }
 
-        if last_snapshot.elapsed() >= snapshot_interval {
-            state.publish(&snapshot);
-            last_snapshot = Instant::now();
+        if last_publish.elapsed() >= publish_interval {
+            state.publish(&pending);
+            last_publish = Instant::now();
         }
     }
 }
 
-fn lookup<'a>(port_map: &'a PortMap, key: &PortKey) -> Option<&'a (i32, String)> {
+fn lookup<'a>(port_map: &'a PortMap, key: &PortKey) -> Option<&'a String> {
     if let Some(owner) = port_map.get(key) {
         return Some(owner);
     }
@@ -451,16 +413,13 @@ mod tests {
         let mut map = PortMap::new();
         map.insert(
             key(Proto::Tcp, "[::ffff:10.0.0.2]:5000", "[::ffff:1.1.1.1]:443"),
-            (1, "node".into()),
+            "node".into(),
         );
-        map.insert(
-            key(Proto::Udp, "[::]:6000", "[::]:0"),
-            (2, "firefox".into()),
-        );
+        map.insert(key(Proto::Udp, "[::]:6000", "[::]:0"), "firefox".into());
         let tcp = key(Proto::Tcp, "10.0.0.2:5000", "1.1.1.1:443");
         let udp = key(Proto::Udp, "10.0.0.2:6000", "1.1.1.1:443");
-        assert_eq!(lookup(&map, &tcp).unwrap().0, 1);
-        assert_eq!(lookup(&map, &udp).unwrap().0, 2);
+        assert_eq!(lookup(&map, &tcp).unwrap(), "node");
+        assert_eq!(lookup(&map, &udp).unwrap(), "firefox");
         // TCP must match exactly: no wildcard fallback.
         let other = key(Proto::Tcp, "10.0.0.2:6000", "1.1.1.1:443");
         assert!(lookup(&map, &other).is_none());
@@ -492,9 +451,8 @@ mod tests {
         a.record(packet(k, true, 100), now);
         a.record(packet(k, false, 900), now);
         assert!(a.pending.is_empty());
-        a.update_ports([(k, (7, "curl".to_string()))].into(), now);
+        a.update_ports([(k, "curl".to_string())].into(), now);
         assert_eq!(a.pending["curl"], (900, 100));
-        assert_eq!(a.totals[&7], (900, 100, "curl".to_string()));
         assert!(a.unresolved.is_empty());
     }
 
@@ -508,15 +466,5 @@ mod tests {
         assert!(a.pending.is_empty());
         a.update_ports(PortMap::new(), now + UNRESOLVED_TIMEOUT);
         assert_eq!(a.pending[UNATTRIBUTED], (500, 0));
-    }
-
-    #[test]
-    fn pid_reuse_starts_a_new_total() {
-        let mut a = Attributor::default();
-        a.credit(1, "a".into(), 1000, 0);
-        a.credit(1, "b".into(), 10, 0);
-        assert_eq!(a.totals[&1], (10, 0, "b".to_string()));
-        assert_eq!(a.pending["a"], (1000, 0));
-        assert_eq!(a.pending["b"], (10, 0));
     }
 }

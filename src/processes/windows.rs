@@ -1,19 +1,19 @@
 use super::capture::{self, port_key, PortMap, Proto, SocketResolver};
-use super::{ProcessSnapshot, SharedProcessSnapshot};
+use super::PendingBytes;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 const NAME_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
-pub fn spawn_process_sampler(interval: Duration) -> SharedProcessSnapshot {
-    let snapshot: SharedProcessSnapshot = Arc::new(Mutex::new(ProcessSnapshot::default()));
-    capture::spawn(Arc::clone(&snapshot), interval, NetstatResolver::default());
-    snapshot
+pub fn spawn_process_sampler(interval: Duration) -> PendingBytes {
+    let pending = PendingBytes::default();
+    capture::spawn(Arc::clone(&pending), interval, NetstatResolver::default());
+    pending
 }
 
 #[derive(Default)]
@@ -87,7 +87,7 @@ fn build_port_map(pid_names: &HashMap<i32, String>) -> PortMap {
                     };
 
                     let key = port_key(proto, local.into(), remote.into());
-                    map.entry(key).or_insert((pid, name));
+                    map.entry(key).or_insert(name);
                 }
             }
         }

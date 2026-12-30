@@ -1,0 +1,41 @@
+# Installed by `sudo ambr service install`, which fills in the ExecStart arguments.
+
+[Unit]
+Description=ambr network usage recorder
+Documentation=https://github.com/niicommey01/ambr
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/ambr daemon
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=ambr
+StateDirectoryMode=0700
+RuntimeDirectory=ambr
+UMask=0077
+
+# Only what counting traffic needs: packet capture and its buffer size, reading which
+# process owns a socket, and loading the eBPF programs.
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_BPF CAP_PERFMON
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_PACKET AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
