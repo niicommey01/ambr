@@ -239,7 +239,7 @@ pub async fn recent_by_interface(
 
 /// Accumulate a per-process byte delta into the current hour bucket (upsert).
 pub async fn save_process_delta(
-    pool: &SqlitePool,
+    db: impl sqlx::SqliteExecutor<'_>,
     name: &str,
     hour: &str,
     rx_delta: i64,
@@ -255,9 +255,22 @@ pub async fn save_process_delta(
     .bind(hour)
     .bind(rx_delta)
     .bind(tx_delta)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
+}
+
+/// Write a batch of per-process byte counts into one hour bucket, all or nothing.
+pub async fn save_process_deltas(
+    pool: &SqlitePool,
+    hour: &str,
+    counts: &crate::processes::ByteCounts,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for (name, (rx_bytes, tx_bytes)) in counts {
+        save_process_delta(&mut *tx, name, hour, *rx_bytes as i64, *tx_bytes as i64).await?;
+    }
+    tx.commit().await
 }
 
 /// Remove process history older than 12 months.

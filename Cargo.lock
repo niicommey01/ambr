@@ -35,6 +35,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "humansize",
+ "libc",
  "pnet",
  "procfs",
  "ratatui",

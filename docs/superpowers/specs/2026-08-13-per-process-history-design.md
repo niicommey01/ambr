@@ -1,5 +1,10 @@
 # Per-Process History
 
+> **Update (2026-12-30):** the recorder no longer computes deltas from snapshots. That lost
+> each process's first minute, and lost processes that lived under a minute entirely. Samplers
+> now add counted bytes to `ProcessSnapshot::pending`, which the recorder drains every 60s and
+> on shutdown. The "Process recorder" steps and "Final-chunk loss" limitation below are obsolete.
+
 ## Overview
 
 Add persistent per-process network-traffic history to `ambr`, so users can audit which

@@ -1,167 +1,30 @@
-use super::{ProcessSnapshot, ProcessUsage, SharedProcessSnapshot, MIB};
-use pnet::datalink::{self, Channel, Config};
-use pnet::packet::{
-    ethernet::EthernetPacket, ip::IpNextHeaderProtocols, ipv4::Ipv4Packet, ipv6::Ipv6Packet,
-    tcp::TcpPacket, udp::UdpPacket, Packet,
-};
+use super::capture::{self, port_key, PortMap, Proto, SocketResolver};
+use super::{ProcessSnapshot, SharedProcessSnapshot};
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     process::Command,
-    sync::{mpsc, Arc, Mutex},
-    thread,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-
-const PORT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
-enum Proto {
-    Tcp,
-    Udp,
-}
-
-#[derive(Clone, Copy)]
-enum Direction {
-    Incoming,
-    Outgoing,
-}
-
-struct PacketRecord {
-    local_ip: IpAddr,
-    local_port: u16,
-    remote_ip: IpAddr,
-    remote_port: u16,
-    proto: Proto,
-    dir: Direction,
-    bytes: usize,
-}
-
-type PortKey = (Proto, IpAddr, u16, IpAddr, u16);
 
 pub fn spawn_process_sampler(interval: Duration) -> SharedProcessSnapshot {
     let snapshot: SharedProcessSnapshot = Arc::new(Mutex::new(ProcessSnapshot::default()));
-
-    let (tx, rx) = mpsc::channel::<PacketRecord>();
-    {
-        let snapshot = Arc::clone(&snapshot);
-        thread::spawn(move || run_aggregator(rx, snapshot, interval));
-    }
-    spawn_pnet_producers(tx);
-
+    capture::spawn(Arc::clone(&snapshot), interval, LsofResolver);
     snapshot
 }
 
-fn spawn_pnet_producers(tx: mpsc::Sender<PacketRecord>) {
-    let ifaces: Vec<_> = datalink::interfaces()
-        .into_iter()
-        .filter(|i| i.is_up() && !i.is_loopback() && !i.ips.is_empty())
-        .collect();
+struct LsofResolver;
 
-    if ifaces.is_empty() {
-        return;
-    }
+impl SocketResolver for LsofResolver {
+    const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
-    for iface in ifaces {
-        let tx = tx.clone();
-        thread::spawn(move || capture_on_interface(iface, tx));
+    fn resolve(&mut self) -> PortMap {
+        build_port_map()
     }
 }
 
-fn run_aggregator(
-    rx: mpsc::Receiver<PacketRecord>,
-    snapshot: SharedProcessSnapshot,
-    snapshot_interval: Duration,
-) {
-    let mut port_map: HashMap<PortKey, (i32, String)> = HashMap::new();
-    let mut pid_totals: HashMap<i32, (u64, u64, String)> = HashMap::new();
-    let mut last_port_refresh = Instant::now();
-    let mut last_snapshot = Instant::now();
-
-    loop {
-        if last_port_refresh.elapsed() >= PORT_REFRESH_INTERVAL {
-            port_map = build_port_map();
-            last_port_refresh = Instant::now();
-        }
-
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(rec) => {
-                if let Some((pid, name)) = lookup_pid(&port_map, &rec).cloned() {
-                    let entry = pid_totals.entry(pid).or_insert((0_u64, 0_u64, name));
-                    match rec.dir {
-                        Direction::Outgoing => entry.1 = entry.1.saturating_add(rec.bytes as u64),
-                        Direction::Incoming => entry.0 = entry.0.saturating_add(rec.bytes as u64),
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => break,
-        }
-
-        if last_snapshot.elapsed() >= snapshot_interval {
-            let mut processes: Vec<ProcessUsage> = Vec::with_capacity(pid_totals.len());
-            for (pid, (rx, tx, name)) in pid_totals.iter() {
-                let rx_mib = *rx as f64 / MIB;
-                let tx_mib = *tx as f64 / MIB;
-                processes.push(ProcessUsage {
-                    pid: *pid,
-                    name: name.clone(),
-                    rx_bytes: *rx,
-                    tx_bytes: *tx,
-                    rx_mib,
-                    tx_mib,
-                    total_mib: rx_mib + tx_mib,
-                });
-            }
-            processes.sort_by(|a, b| {
-                b.total_mib
-                    .partial_cmp(&a.total_mib)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            if let Ok(mut guard) = snapshot.lock() {
-                guard.processes = processes;
-            }
-            last_snapshot = Instant::now();
-        }
-    }
-}
-
-fn lookup_pid<'a>(
-    port_map: &'a HashMap<PortKey, (i32, String)>,
-    rec: &PacketRecord,
-) -> Option<&'a (i32, String)> {
-    let exact = port_map.get(&(
-        rec.proto,
-        rec.local_ip,
-        rec.local_port,
-        rec.remote_ip,
-        rec.remote_port,
-    ));
-    if exact.is_some() {
-        return exact;
-    }
-    if rec.proto == Proto::Udp {
-        let unspecified = match rec.remote_ip {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        };
-        if let local @ Some(_) =
-            port_map.get(&(rec.proto, rec.local_ip, rec.local_port, unspecified, 0))
-        {
-            return local;
-        }
-        if let wild @ Some(_) =
-            port_map.get(&(rec.proto, unspecified, rec.local_port, unspecified, 0))
-        {
-            return wild;
-        }
-    }
-    None
-}
-
-fn build_port_map() -> HashMap<PortKey, (i32, String)> {
-    let mut map = HashMap::new();
+fn build_port_map() -> PortMap {
+    let mut map = PortMap::new();
 
     if let Ok(output) = Command::new("lsof")
         .args(["-iTCP", "-sTCP:ESTABLISHED", "-P", "-n", "-F", "pcn"])
@@ -184,7 +47,7 @@ fn build_port_map() -> HashMap<PortKey, (i32, String)> {
     map
 }
 
-fn parse_lsof_output(text: &str, proto: Proto, map: &mut HashMap<PortKey, (i32, String)>) {
+fn parse_lsof_output(text: &str, proto: Proto, map: &mut PortMap) {
     let mut current_pid: Option<i32> = None;
     let mut current_name: Option<String> = None;
 
@@ -211,7 +74,7 @@ fn parse_lsof_output(text: &str, proto: Proto, map: &mut HashMap<PortKey, (i32, 
                 if let Some(pid) = current_pid {
                     if let Some((local, remote)) = parse_lsof_address(&value) {
                         let name = current_name.clone().unwrap_or_else(|| pid.to_string());
-                        let key = (proto, local.0, local.1, remote.0, remote.1);
+                        let key = port_key(proto, local.into(), remote.into());
                         map.entry(key).or_insert((pid, name));
                     }
                 }
@@ -264,141 +127,5 @@ fn parse_socket_addr(s: &str) -> Option<(IpAddr, u16)> {
         Some((ip, port))
     } else {
         None
-    }
-}
-
-fn capture_on_interface(iface: datalink::NetworkInterface, tx: mpsc::Sender<PacketRecord>) {
-    let mut local_v4 = Vec::new();
-    let mut local_v6 = Vec::new();
-    for ipnet in &iface.ips {
-        match ipnet.ip() {
-            IpAddr::V4(v4) => local_v4.push(v4),
-            IpAddr::V6(v6) => local_v6.push(v6),
-        }
-    }
-
-    let config = Config {
-        read_timeout: Some(Duration::from_millis(200)),
-        ..Config::default()
-    };
-
-    let (_, mut rx) = match datalink::channel(&iface, config) {
-        Ok(Channel::Ethernet(txch, rxch)) => (txch, rxch),
-        Ok(_) => return,
-        Err(_) => return,
-    };
-
-    loop {
-        match rx.next() {
-            Ok(frame) => {
-                if let Some(rec) = parse_packet(frame, &local_v4, &local_v6) {
-                    let _ = tx.send(rec);
-                }
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                continue;
-            }
-            Err(_) => break,
-        }
-    }
-}
-
-fn parse_packet(
-    frame: &[u8],
-    local_v4: &[Ipv4Addr],
-    local_v6: &[Ipv6Addr],
-) -> Option<PacketRecord> {
-    let eth = EthernetPacket::new(frame)?;
-    let payload = eth.payload();
-
-    match eth.get_ethertype() {
-        pnet::packet::ethernet::EtherTypes::Ipv4 => {
-            let ip = Ipv4Packet::new(payload)?;
-            let src = ip.get_source();
-            let dst = ip.get_destination();
-            let len = ip.payload().len();
-
-            let (proto, sport, dport) = match ip.get_next_level_protocol() {
-                IpNextHeaderProtocols::Tcp => {
-                    let tcp = TcpPacket::new(ip.payload())?;
-                    (Proto::Tcp, tcp.get_source(), tcp.get_destination())
-                }
-                IpNextHeaderProtocols::Udp => {
-                    let udp = UdpPacket::new(ip.payload())?;
-                    (Proto::Udp, udp.get_source(), udp.get_destination())
-                }
-                _ => return None,
-            };
-
-            if local_v4.contains(&src) {
-                Some(PacketRecord {
-                    local_ip: IpAddr::V4(src),
-                    local_port: sport,
-                    remote_ip: IpAddr::V4(dst),
-                    remote_port: dport,
-                    proto,
-                    dir: Direction::Outgoing,
-                    bytes: len,
-                })
-            } else if local_v4.contains(&dst) {
-                Some(PacketRecord {
-                    local_ip: IpAddr::V4(dst),
-                    local_port: dport,
-                    remote_ip: IpAddr::V4(src),
-                    remote_port: sport,
-                    proto,
-                    dir: Direction::Incoming,
-                    bytes: len,
-                })
-            } else {
-                None
-            }
-        }
-        pnet::packet::ethernet::EtherTypes::Ipv6 => {
-            let ip = Ipv6Packet::new(payload)?;
-            let src = ip.get_source();
-            let dst = ip.get_destination();
-            let len = ip.payload().len();
-
-            let (proto, sport, dport) = match ip.get_next_header() {
-                IpNextHeaderProtocols::Tcp => {
-                    let tcp = TcpPacket::new(ip.payload())?;
-                    (Proto::Tcp, tcp.get_source(), tcp.get_destination())
-                }
-                IpNextHeaderProtocols::Udp => {
-                    let udp = UdpPacket::new(ip.payload())?;
-                    (Proto::Udp, udp.get_source(), udp.get_destination())
-                }
-                _ => return None,
-            };
-
-            if local_v6.contains(&src) {
-                Some(PacketRecord {
-                    local_ip: IpAddr::V6(src),
-                    local_port: sport,
-                    remote_ip: IpAddr::V6(dst),
-                    remote_port: dport,
-                    proto,
-                    dir: Direction::Outgoing,
-                    bytes: len,
-                })
-            } else if local_v6.contains(&dst) {
-                Some(PacketRecord {
-                    local_ip: IpAddr::V6(dst),
-                    local_port: dport,
-                    remote_ip: IpAddr::V6(src),
-                    remote_port: sport,
-                    proto,
-                    dir: Direction::Incoming,
-                    bytes: len,
-                })
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
 }

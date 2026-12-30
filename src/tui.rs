@@ -464,10 +464,15 @@ fn render_process_history(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     if app.process_history.is_empty() {
-        let text = "No per-process network data for this window yet.\n\n\
-                    On Linux, ambr attributes traffic to processes by watching sockets\n\
-                    and packets; you may need to run with sufficient permissions\n\
-                    (e.g. as root or with raw socket capabilities).";
+        let text = if cfg!(all(windows, not(feature = "npcap"))) {
+            "This build of ambr does not track individual processes.\n\n\
+             On Windows that needs Npcap and a build with the `npcap` feature."
+        } else {
+            "No per-process network data for this window yet.\n\n\
+             ambr attributes traffic to processes by watching sockets and packets;\n\
+             you may need to run it with sufficient permissions\n\
+             (e.g. as root or with raw socket capabilities)."
+        };
         frame.render_widget(
             Paragraph::new(text).style(Style::default().fg(theme::HINT).bg(theme::BG)),
             table_area,

@@ -150,6 +150,13 @@ sudo ./target/release/ambr daemon
 
 The daemon and client work without eBPF; the current Linux process view uses `/proc` + raw packet capture. When `ebpf` is enabled, the daemon will try to use eBPF first and fall back automatically if eBPF can’t attach.
 
+The two methods count slightly differently:
+
+- **eBPF** counts the bytes each process sent and received, excluding packet headers and loopback. It includes processes that exit quickly.
+- **Packet capture** includes TCP/UDP headers, so totals are slightly higher. Traffic whose process exits before it can be looked up is listed as `(unattributed)`.
+
+**Per-process tracking on Windows** – The standard Windows build does not track processes, because capturing packets needs [Npcap](https://npcap.com). To enable it, install Npcap and its SDK, then build with `--features npcap`. That binary will not start on a machine without Npcap.
+
 Binary: `target/release/ambr` (or `ambr.exe` on Windows). To install into your PATH: `cargo install --path .`.
 
 ### Building release artifacts

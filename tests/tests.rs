@@ -158,3 +158,25 @@ async fn test_prune_process_history() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[tokio::test]
+async fn test_flush_saves_pending_once_and_keeps_it_on_failure() {
+    use ambr::{process_recorder::flush, processes::ProcessSnapshot};
+    use std::sync::{Arc, Mutex};
+
+    let pool = test_pool().await;
+    let state = Arc::new(Mutex::new(ProcessSnapshot::default()));
+    // The process is not in `processes`: it has already exited.
+    let counts = [("curl".to_string(), (4096, 1024))];
+    state.lock().unwrap().add_pending(counts.clone().into());
+    flush(&pool, &state).await.unwrap();
+    flush(&pool, &state).await.unwrap();
+    let rows = db::process_usage_since(&pool, "-1 hours").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!((rows[0].total_mib - 5120.0 / MIB).abs() < 1e-9);
+
+    state.lock().unwrap().add_pending(counts.into());
+    pool.close().await;
+    assert!(flush(&pool, &state).await.is_err());
+    assert_eq!(state.lock().unwrap().pending["curl"], (4096, 1024));
+}

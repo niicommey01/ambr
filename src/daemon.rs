@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
+use tokio::signal::unix::{signal, SignalKind};
 
 #[derive(Serialize, Deserialize)]
 pub struct SnapshotMessage {
@@ -80,8 +81,15 @@ pub async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>
     let live_state = Arc::new(live_state);
     let process_state = Arc::new(process_state);
 
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
     loop {
-        match listener.accept().await {
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+        };
+        match accepted {
             Ok((stream, _)) => {
                 let live_state = Arc::clone(&live_state);
                 let process_state = Arc::clone(&process_state);
@@ -92,6 +100,11 @@ pub async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>
             Err(e) => eprintln!("ambr daemon: accept error: {}", e),
         }
     }
+
+    // Save what was counted since the last periodic flush.
+    crate::process_recorder::flush(&pool, &process_state).await?;
+    let _ = std::fs::remove_file(&sock_path);
+    Ok(())
 }
 
 fn into_snapshot_message(
