@@ -31,3 +31,58 @@ jobs:
 
       - name: Test
         run: cargo test
+
+      - name: Release binary stays under 8 MB
+        run: |
+          cargo build --release
+          size=$(stat -c %s target/release/ambr)
+          echo "ambr is $size bytes"
+          test "$size" -le 8000000
+
+  # Releases ship for these platforms too, so make sure they keep building.
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-macos"
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+  build-windows:
+    name: Build (Windows, as released)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-windows"
+
+      - name: Build
+        run: cargo build --target x86_64-pc-windows-gnu
+
+      - name: Check per-process capture
+        run: cargo check --target x86_64-pc-windows-gnu --features npcap
