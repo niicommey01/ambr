@@ -1,6 +1,6 @@
 pub mod db;
+pub mod interfaces;
 pub mod live;
-pub mod process_recorder;
 pub mod processes;
 pub mod recorder;
 

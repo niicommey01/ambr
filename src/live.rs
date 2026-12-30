@@ -3,84 +3,63 @@
 //! Reading interface counters needs no privileges, so the TUI does it directly whether
 //! or not a daemon is running.
 
-use crate::db::LiveInterfaceRow;
-use std::collections::HashMap;
-use sysinfo::Networks;
-
-const MIB: f64 = 1024.0 * 1024.0;
+use crate::interfaces::{InterfaceCounters, InterfaceDelta};
+use std::collections::BTreeMap;
 
 #[derive(Default)]
-struct Counter {
-    last: (u64, u64),
-    total: (u64, u64),
+struct Total {
+    counted: bool,
+    rx: u64,
+    tx: u64,
 }
 
 pub struct LiveCounter {
-    networks: Networks,
-    interfaces: HashMap<String, Counter>,
+    counters: InterfaceCounters,
+    totals: BTreeMap<String, Total>,
 }
 
 impl LiveCounter {
     /// Start counting from now.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        let mut counter = Self {
-            networks: Networks::new_with_refreshed_list(),
-            interfaces: HashMap::new(),
+        let mut live = Self {
+            counters: InterfaceCounters::new(),
+            totals: BTreeMap::new(),
         };
-        counter.update();
-        counter
+        live.refresh();
+        live
     }
 
     pub fn refresh(&mut self) {
-        self.networks.refresh(true);
-        self.update();
-    }
-
-    fn update(&mut self) {
-        for (name, data) in &self.networks {
-            let now = (data.total_received(), data.total_transmitted());
-            if let Some(c) = self.interfaces.get_mut(name) {
-                // A counter that went backwards was reset, e.g. by a driver reload.
-                c.total.0 += now.0.saturating_sub(c.last.0);
-                c.total.1 += now.1.saturating_sub(c.last.1);
-                c.last = now;
-            } else {
-                let counter = Counter {
-                    last: now,
-                    total: (0, 0),
-                };
-                self.interfaces.insert(name.clone(), counter);
-            }
+        for d in self.counters.sample() {
+            let total = self.totals.entry(d.name).or_default();
+            total.counted = d.counted;
+            total.rx += d.rx;
+            total.tx += d.tx;
         }
     }
 
-    /// Received, transmitted and total MiB over all interfaces.
-    pub fn total_mib(&self) -> (f64, f64, f64) {
-        let (rx, tx) = self
-            .interfaces
+    /// Bytes received and transmitted over all interfaces that belong in totals.
+    pub fn total(&self) -> (u64, u64) {
+        self.totals
             .values()
-            .fold((0, 0), |sum, c| (sum.0 + c.total.0, sum.1 + c.total.1));
-        (rx as f64 / MIB, tx as f64 / MIB, (rx + tx) as f64 / MIB)
+            .filter(|t| t.counted)
+            .fold((0, 0), |sum, t| (sum.0 + t.rx, sum.1 + t.tx))
     }
 
-    /// Totals per interface, busiest first.
-    pub fn by_interface(&self) -> Vec<LiveInterfaceRow> {
-        let mut rows: Vec<LiveInterfaceRow> = self
-            .interfaces
+    /// Bytes per interface: those in the total first, then busiest first.
+    pub fn by_interface(&self) -> Vec<InterfaceDelta> {
+        let mut rows: Vec<InterfaceDelta> = self
+            .totals
             .iter()
-            .map(|(name, c)| LiveInterfaceRow {
-                interface: name.clone(),
-                rx_mib: c.total.0 as f64 / MIB,
-                tx_mib: c.total.1 as f64 / MIB,
-                total_mib: (c.total.0 + c.total.1) as f64 / MIB,
+            .map(|(name, t)| InterfaceDelta {
+                name: name.clone(),
+                counted: t.counted,
+                rx: t.rx,
+                tx: t.tx,
             })
             .collect();
-        rows.sort_by(|a, b| {
-            b.total_mib
-                .total_cmp(&a.total_mib)
-                .then_with(|| a.interface.cmp(&b.interface))
-        });
+        rows.sort_by_key(|r| (!r.counted, std::cmp::Reverse(r.rx + r.tx)));
         rows
     }
 }

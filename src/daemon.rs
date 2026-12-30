@@ -6,7 +6,8 @@
 //! Each message is a little-endian `u32` length followed by that much JSON. The client
 //! sends a [`Request`] and gets one [`Response`] back.
 
-use crate::{db, process_recorder, processes, recorder};
+use crate::db;
+use crate::recorder::{self, Recorder};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -37,7 +38,7 @@ pub enum Request {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     History(db::History),
-    Processes(Vec<db::ProcessPeriodRow>),
+    Processes(Vec<db::ProcessRow>),
     /// This user may not read the daemon's data.
     Denied,
     Error(String),
@@ -53,8 +54,7 @@ fn user_socket_path() -> Option<PathBuf> {
 // ---- Server ----
 
 struct Server {
-    pool: sqlx::SqlitePool,
-    pending: processes::PendingBytes,
+    recorder: Arc<Recorder>,
     /// Users, besides root and the daemon's own, who may read the data.
     allowed_uids: Vec<u32>,
 }
@@ -69,21 +69,14 @@ pub async fn run_daemon(allowed_uids: Vec<u32>) -> Result<(), Error> {
     // Bind before recording: two daemons would count everything twice.
     let listener = bind(&socket)?;
 
-    let pool = db::open(&crate::default_db_path()?).await?;
-    let pool_rec = pool.clone();
-    tokio::spawn(async move {
-        let _ = recorder::run_recorder(pool_rec, 10).await;
-    });
-    let pending = processes::spawn_process_sampler(Duration::from_millis(200));
-    let (pool_pr, pending_pr) = (pool.clone(), pending.clone());
-    tokio::spawn(async move {
-        let _ = process_recorder::run_process_recorder(pool_pr, pending_pr).await;
-    });
+    let path = crate::default_db_path()?;
+    let _lock = recorder::lock(&path)?.ok_or("another ambr is recording; close it first")?;
+    let pool = db::open(&path).await?;
+    let recorder = Recorder::start(pool);
     eprintln!("ambr daemon: listening on {}", socket.display());
 
     let server = Arc::new(Server {
-        pool,
-        pending,
+        recorder,
         allowed_uids,
     });
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -113,7 +106,7 @@ pub async fn run_daemon(allowed_uids: Vec<u32>) -> Result<(), Error> {
     }
 
     // Save what was counted since the last periodic flush.
-    process_recorder::flush(&server.pool, &server.pending).await?;
+    server.recorder.flush().await?;
     let _ = std::fs::remove_file(&socket);
     Ok(())
 }
@@ -169,10 +162,10 @@ impl Server {
 
     async fn answer(&self, request: Request) -> Result<Response, sqlx::Error> {
         Ok(match request {
-            Request::History => Response::History(db::history(&self.pool).await?),
-            Request::Processes { hours } => Response::Processes(
-                process_recorder::recent_processes(&self.pool, &self.pending, hours).await?,
-            ),
+            Request::History => Response::History(self.recorder.history().await?),
+            Request::Processes { hours } => {
+                Response::Processes(self.recorder.process_usage(hours).await?)
+            }
         })
     }
 }
@@ -227,7 +220,7 @@ impl Client {
         }
     }
 
-    pub fn processes(&mut self, hours: u32) -> Result<Vec<db::ProcessPeriodRow>, Error> {
+    pub fn processes(&mut self, hours: u32) -> Result<Vec<db::ProcessRow>, Error> {
         match self.call(&Request::Processes { hours })? {
             Response::Processes(rows) => Ok(rows),
             other => Err(unexpected(other)),
@@ -276,6 +269,7 @@ fn unexpected(response: Response) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::processes::PendingBytes;
 
     /// Serve one in-memory database on a temporary socket and return a client for it.
     async fn start(allowed: bool, name: &str) -> (Client, PathBuf) {
@@ -286,16 +280,23 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        db::init_db(&pool).await.unwrap();
-        db::save_delta(&pool, "eth0", &1000, &2000).await.unwrap();
-        let pending = processes::PendingBytes::default();
+        db::init(&pool).await.unwrap();
+        let eth0 = crate::interfaces::InterfaceDelta {
+            name: "eth0".into(),
+            counted: true,
+            rx: 1000,
+            tx: 2000,
+        };
+        db::save(&pool, crate::recorder::now(), &[eth0], &Default::default())
+            .await
+            .unwrap();
+        let pending = PendingBytes::default();
         pending
             .lock()
             .unwrap()
             .insert("curl".into(), (1024 * 1024, 0));
         let server = Server {
-            pool,
-            pending,
+            recorder: Arc::new(Recorder::new(pool, pending)),
             allowed_uids: vec![],
         };
         tokio::spawn(async move {
@@ -341,8 +342,10 @@ mod tests {
     #[tokio::test]
     async fn only_listed_users_may_read() {
         let server = Server {
-            pool: sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
-            pending: Default::default(),
+            recorder: Arc::new(Recorder::new(
+                sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
+                PendingBytes::default(),
+            )),
             allowed_uids: vec![4_000_001],
         };
         assert!(server.may_read(0));

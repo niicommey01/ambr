@@ -22,7 +22,7 @@ A **terminal user interface (TUI)** for monitoring network traffic. It records p
   - **Daily** – Last 31 days
   - **Weekly** – Last 12 weeks
   - **Monthly** – Last 12 months
-- **Background recording** – A recorder task samples network counters every 10 seconds and stores deltas in SQLite, so history is built automatically.
+- **Background recording** – Network counters are sampled continuously and saved to SQLite every minute, so history is built automatically.
 - **Per-interface breakdown** – Live view includes a table of each interface (e.g. `wlan0`, `eth0`, `lo`) with Rx, Tx, and total MiB.
 - **Cross-platform** – Runs on Linux, macOS, and Windows (Rust + `sysinfo` + `crossterm`/`ratatui`).
 
@@ -123,23 +123,25 @@ The hint bar at the bottom shows: `← → Tab │ q / Esc Quit`.
 ## Tabs and data
 
 - **Live** – Totals since this ambr session started (Rx ↓, Tx ↑, Total ◆) in MiB, plus a “By interface (since start)” table. Refreshes every **200 ms** on this tab.
-- **Hourly / Daily / Weekly / Monthly** – Tables with columns: Period, Rx (MiB), Tx (MiB), Total (MiB). Data is refreshed when you switch to the tab (and once at startup).
+- **Hourly / Daily / Weekly / Monthly** – Tables with columns: Period, Rx (MiB), Tx (MiB), Total (MiB), in your local time. Weeks are ISO weeks, starting on Monday.
+- **Process History** – Usage per process over the last hour, 24 hours, 7, 30 or 90 days.
 
-The recorder runs in the background and writes new samples every **10 seconds**. Live data is derived from these samples; history is aggregated from the same table.
+**What counts towards totals** – Only real network links: Wi-Fi, Ethernet, mobile and tethering. Loopback traffic never leaves your machine, and VPN, container and bridge traffic is already counted on the link that carries it. The Live tab still lists those interfaces, marked `*`.
+
+Traffic is saved once a minute, and whenever you open a history tab. After two days, minutes are merged into hours to keep the database small. Interface history is kept indefinitely and process history for 12 months.
 
 ---
 
 ## Configuration
 
 - **Database path** – Stored in the user data directory (`~/.local/share/ambr/` on Linux, `~/Library/Application Support/ambr/` on macOS, `%LOCALAPPDATA%\ambr\` on Windows). The app creates the directory on first run.
-- **Recording interval** – 10 seconds (hardcoded in `src/main.rs`).
 - **Refresh** – every 200 ms on the Live tab; other tabs reload when opened and once a minute.
 
 ---
 
 ## For developers
 
-Clone the repo and build from source. Requires [Rust](https://rustup.rs) 1.70+.
+Clone the repo and build from source. Requires [Rust](https://rustup.rs) 1.89+.
 
 ```bash
 git clone https://github.com/niicommey01/ambr.git
@@ -226,11 +228,11 @@ ambr/
 │   ├── source.rs            # Where the TUI gets data: a daemon, or its own recorder
 │   ├── daemon.rs            # Daemon, and the client that talks to it
 │   ├── service.rs           # systemd service install/uninstall
-│   ├── live.rs              # Interface counters for the Live tab
-│   ├── recorder.rs          # Interface counters → database, every 10s
+│   ├── live.rs              # Totals for the Live tab
+│   ├── recorder.rs          # Collects both and saves them every minute
 │   ├── processes/           # Per-process byte counting (packet capture, per OS)
 │   ├── ebpf.rs              # Per-process byte counting (eBPF)
-│   ├── process_recorder.rs  # Per-process counts → database, every 60s
+│   ├── interfaces.rs        # Interface counters, and which ones count towards totals
 │   └── db.rs                # SQLite schema and queries
 ├── ambr-ebpf/               # Kernel side of the eBPF counter
 ├── contrib/ambr.service     # systemd unit
@@ -246,7 +248,6 @@ ambr/
 | **sqlx** (SQLite) | Database and async queries      |
 | **sysinfo**      | Network interface stats         |
 | **tokio**        | Async runtime and background task |
-| **chrono**       | Timestamps (via sqlx)           |
 
 ---
 

@@ -1,11 +1,37 @@
+//! The SQLite database: schema, migration and queries.
+//!
+//! Traffic is stored in time buckets identified by their start in Unix time. New traffic
+//! goes into one-minute buckets. [`compact`] merges those older than two days into one
+//! bucket per hour of local time, so recent windows are precise and the file stays small.
+
+use crate::interfaces::{is_uplink, InterfaceDelta};
+use crate::processes::ByteCounts;
 use serde::{Deserialize, Serialize};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
-    FromRow,
+    FromRow, SqliteConnection,
 };
 use std::path::Path;
 
-/// Open the database at `path`, creating it if needed.
+const SCHEMA_VERSION: i64 = 1;
+/// How long to keep one-minute detail. Must cover the 24-hour views.
+const DETAIL_SECONDS: i64 = 48 * 3600;
+const MIB: f64 = 1024.0 * 1024.0;
+
+/// Start of the local hour containing `$t`. Not every time zone is a whole number of
+/// hours from UTC.
+macro_rules! local_hour {
+    ($t:literal) => {
+        concat!(
+            $t,
+            " - CAST(strftime('%s', ",
+            $t,
+            ", 'unixepoch', 'localtime') AS INTEGER) % 3600"
+        )
+    };
+}
+
+/// Open the database at `path`, creating or upgrading it if needed.
 pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     // Each connection costs a thread and a page cache, and one is enough here.
     let pool = SqlitePoolOptions::new()
@@ -16,61 +42,231 @@ pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
                 .create_if_missing(true),
         )
         .await?;
-    init_db(&pool).await?;
+    init(&pool).await?;
     Ok(pool)
 }
 
-pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("PRAGMA journal_mode = WAL")
         .execute(pool)
         .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS traffic (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, 
-            interface TEXT NOT NULL, 
-            rx_bytes INTEGER NOT NULL,
-            tx_bytes INTEGER NOT NULL,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS process_traffic (
-            process_name TEXT NOT NULL,
-            hour TEXT NOT NULL,
-            rx_bytes INTEGER NOT NULL,
-            tx_bytes INTEGER NOT NULL,
-            PRIMARY KEY (process_name, hour)
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_process_traffic_hour ON process_traffic(hour)")
-        .execute(pool)
+
+    // IMMEDIATE, so that two processes starting together cannot both upgrade.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
         .await?;
+    if version > SCHEMA_VERSION {
+        return Err(error("this database was made by a newer version of ambr"));
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    sqlx::raw_sql(
+        "CREATE TABLE interfaces (
+             name    TEXT PRIMARY KEY,
+             counted INTEGER NOT NULL  -- whether its traffic belongs in totals
+         ) WITHOUT ROWID;
+         CREATE TABLE interface_usage (
+             bucket    INTEGER NOT NULL,
+             interface TEXT NOT NULL,
+             rx_bytes  INTEGER NOT NULL,
+             tx_bytes  INTEGER NOT NULL,
+             PRIMARY KEY (bucket, interface)
+         ) WITHOUT ROWID;
+         CREATE TABLE process_usage (
+             bucket   INTEGER NOT NULL,
+             process  TEXT NOT NULL,
+             rx_bytes INTEGER NOT NULL,
+             tx_bytes INTEGER NOT NULL,
+             PRIMARY KEY (bucket, process)
+         ) WITHOUT ROWID;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let upgraded = import_version_0(&mut tx).await?;
+    sqlx::raw_sql(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    if upgraded {
+        // Give the space of the old tables back. Harmless if it fails.
+        let _ = sqlx::raw_sql("VACUUM").execute(pool).await;
+    }
     Ok(())
 }
 
-pub async fn save_delta(
-    pool: &SqlitePool,
-    interface: &str,
-    rx_delta: &i64,
-    tx_delta: &i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO traffic (interface, rx_bytes, tx_bytes) VALUES (?, ?, ?)")
-        .bind(interface)
-        .bind(rx_delta)
-        .bind(tx_delta)
-        .execute(pool)
+/// Move data from the original tables: `traffic`, with a row per interface every 10
+/// seconds, and `process_traffic`, by UTC hour. Returns whether there was any.
+async fn import_version_0(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    let mut found = false;
+    for (old, name, time, new, new_name) in [
+        (
+            "traffic",
+            "interface",
+            "timestamp",
+            "interface_usage",
+            "interface",
+        ),
+        (
+            "process_traffic",
+            "process_name",
+            "hour",
+            "process_usage",
+            "process",
+        ),
+    ] {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?)")
+                .bind(old)
+                .fetch_one(&mut *db)
+                .await?;
+        if !exists {
+            continue;
+        }
+        found = true;
+        sqlx::raw_sql(&format!(
+            "INSERT INTO {new} (bucket, {new_name}, rx_bytes, tx_bytes)
+             SELECT CAST(strftime('%s', {time}) AS INTEGER) / 60 * 60 AS minute,
+                    {name}, SUM(rx_bytes), SUM(tx_bytes)
+             FROM {old}
+             WHERE rx_bytes > 0 OR tx_bytes > 0
+             GROUP BY minute, {name}"
+        ))
+        .execute(&mut *db)
         .await?;
 
+        // Only delete the original once every byte is accounted for.
+        let mut sums = Vec::new();
+        for table in [old, new] {
+            let sum: (i64, i64) = sqlx::query_as(&format!(
+                "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0) FROM {table}"
+            ))
+            .fetch_one(&mut *db)
+            .await?;
+            sums.push(sum);
+        }
+        if sums[0] != sums[1] {
+            return Err(error("upgrading the database would lose data"));
+        }
+        sqlx::raw_sql(&format!("DROP TABLE {old}"))
+            .execute(&mut *db)
+            .await?;
+    }
+
+    let names: Vec<String> = sqlx::query_scalar("SELECT DISTINCT interface FROM interface_usage")
+        .fetch_all(&mut *db)
+        .await?;
+    for name in names {
+        save_interface(&mut *db, &name, is_uplink(&name)).await?;
+    }
+    Ok(found)
+}
+
+fn error(message: &'static str) -> sqlx::Error {
+    sqlx::Error::Configuration(message.into())
+}
+
+async fn save_interface(
+    db: &mut SqliteConnection,
+    name: &str,
+    counted: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO interfaces (name, counted) VALUES (?1, ?2)
+         ON CONFLICT DO UPDATE SET counted = ?2 WHERE counted != ?2",
+    )
+    .bind(name)
+    .bind(counted)
+    .execute(db)
+    .await?;
     Ok(())
+}
+
+/// Add traffic to the bucket for `minute`, all or nothing.
+pub async fn save(
+    pool: &SqlitePool,
+    minute: i64,
+    interfaces: &[InterfaceDelta],
+    processes: &ByteCounts,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for i in interfaces {
+        save_interface(&mut tx, &i.name, i.counted).await?;
+        sqlx::query(
+            "INSERT INTO interface_usage (bucket, interface, rx_bytes, tx_bytes)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET rx_bytes = rx_bytes + excluded.rx_bytes,
+                                       tx_bytes = tx_bytes + excluded.tx_bytes",
+        )
+        .bind(minute)
+        .bind(&i.name)
+        .bind(i.rx as i64)
+        .bind(i.tx as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for (name, (rx, tx_bytes)) in processes {
+        sqlx::query(
+            "INSERT INTO process_usage (bucket, process, rx_bytes, tx_bytes)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET rx_bytes = rx_bytes + excluded.rx_bytes,
+                                       tx_bytes = tx_bytes + excluded.tx_bytes",
+        )
+        .bind(minute)
+        .bind(name)
+        .bind(*rx as i64)
+        .bind(*tx_bytes as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Merge minute buckets older than two days into hours, and drop process history older
+/// than 12 months.
+pub async fn compact(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for (table, name) in [
+        ("interface_usage", "interface"),
+        ("process_usage", "process"),
+    ] {
+        // End on a whole hour, so that no hour is ever half merged.
+        let hour = local_hour!("bucket");
+        let cutoff = format!("bucket < (SELECT {})", local_hour!("?1"));
+        sqlx::query(&format!(
+            "INSERT INTO {table} (bucket, {name}, rx_bytes, tx_bytes)
+             SELECT {hour} AS hour, {name}, SUM(rx_bytes), SUM(tx_bytes)
+             FROM {table}
+             WHERE {cutoff} AND bucket != {hour}
+             GROUP BY hour, {name}
+             ON CONFLICT DO UPDATE SET rx_bytes = rx_bytes + excluded.rx_bytes,
+                                       tx_bytes = tx_bytes + excluded.tx_bytes"
+        ))
+        .bind(now - DETAIL_SECONDS)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE {cutoff} AND bucket != {hour}"
+        ))
+        .bind(now - DETAIL_SECONDS)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "DELETE FROM process_usage
+         WHERE bucket < CAST(strftime('%s', ?, 'unixepoch', '-12 months') AS INTEGER)",
+    )
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 #[derive(FromRow)]
-struct AggRow {
-    period: String,
+struct Sums {
+    label: String,
     rx: i64,
     tx: i64,
 }
@@ -83,107 +279,18 @@ pub struct PeriodRow {
     pub total_mib: f64,
 }
 
-const MIB: f64 = 1024.0 * 1024.0;
-
-fn agg_to_period(r: AggRow) -> PeriodRow {
-    let rx_mib = r.rx as f64 / MIB;
-    let tx_mib: f64 = r.tx as f64 / MIB;
-    PeriodRow {
-        period: r.period,
-        rx_mib,
-        tx_mib,
-        total_mib: rx_mib + tx_mib,
+impl From<Sums> for PeriodRow {
+    fn from(s: Sums) -> Self {
+        Self {
+            period: s.label,
+            rx_mib: s.rx as f64 / MIB,
+            tx_mib: s.tx as f64 / MIB,
+            total_mib: (s.rx + s.tx) as f64 / MIB,
+        }
     }
 }
 
-pub async fn usage_by_hour(pool: &SqlitePool, limit: u32) -> Result<Vec<PeriodRow>, sqlx::Error> {
-    let rows = sqlx::query_as(
-        r#"
-        SELECT
-            strftime('%Y-%m-%d %H:00', timestamp) AS period,
-            SUM(rx_bytes) AS rx,
-            SUM(tx_bytes) AS tx
-        FROM traffic
-        WHERE timestamp >= datetime('now', '-7 days')
-        GROUP BY period
-        ORDER BY period DESC
-        LIMIT ?
-        "#,
-    )
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await?;
-
-    let out = rows.into_iter().map(agg_to_period).collect();
-
-    Ok(out)
-}
-
-pub async fn usage_by_day(pool: &SqlitePool, limit: u32) -> Result<Vec<PeriodRow>, sqlx::Error> {
-    let rows = sqlx::query_as(
-        r#"
-        SELECT
-            strftime('%Y-%m-%d', timestamp) AS period,
-            SUM(rx_bytes) AS rx,
-            SUM(tx_bytes) AS tx
-        FROM traffic
-        GROUP BY period
-        ORDER BY period DESC
-        LIMIT ?
-        "#,
-    )
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await?;
-
-    let out = rows.into_iter().map(agg_to_period).collect();
-    Ok(out)
-}
-
-pub async fn usage_by_week(pool: &SqlitePool, limit: u32) -> Result<Vec<PeriodRow>, sqlx::Error> {
-    let rows = sqlx::query_as(
-        r#"
-        SELECT
-            strftime('%Y-W%W', timestamp) AS period,
-            SUM(rx_bytes) AS rx,
-            SUM(tx_bytes) AS tx
-        FROM traffic
-        GROUP BY period
-        ORDER by period DESC
-        LIMIT ?
-        "#,
-    )
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await?;
-
-    let out = rows.into_iter().map(agg_to_period).collect();
-    Ok(out)
-}
-
-pub async fn usage_by_month(pool: &SqlitePool, limit: u32) -> Result<Vec<PeriodRow>, sqlx::Error> {
-    let rows = sqlx::query_as(
-        r#"
-        SELECT
-            strftime('%Y-%m', timestamp) AS period,
-            SUM(rx_bytes) AS rx,
-            SUM(tx_bytes) AS tx
-        FROM traffic
-        GROUP BY period
-        ORDER BY period DESC
-        LIMIT ?
-        "#,
-    )
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await?;
-
-    let out = rows.into_iter().map(agg_to_period).collect();
-
-    Ok(out)
-}
-
-/// Rows for all the history tabs.
+/// Rows for all the history tabs, newest first, in local time.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct History {
     pub hourly: Vec<PeriodRow>,
@@ -192,179 +299,67 @@ pub struct History {
     pub monthly: Vec<PeriodRow>,
 }
 
-pub async fn history(pool: &SqlitePool) -> Result<History, sqlx::Error> {
+pub async fn history(pool: &SqlitePool, now: i64) -> Result<History, sqlx::Error> {
+    let week_ago = now - 7 * 24 * 3600;
     Ok(History {
-        hourly: usage_by_hour(pool, 24).await?,
-        daily: usage_by_day(pool, 31).await?,
-        weekly: usage_by_week(pool, 12).await?,
-        monthly: usage_by_month(pool, 12).await?,
+        hourly: usage_by(pool, "%Y-%m-%d %H:00", week_ago, 24).await?,
+        daily: usage_by(pool, "%Y-%m-%d", 0, 31).await?,
+        // ISO weeks, which do not split at New Year.
+        weekly: usage_by(pool, "%G-W%V", 0, 12).await?,
+        monthly: usage_by(pool, "%Y-%m", 0, 12).await?,
     })
 }
 
-// ---- Live tab: recent usage (totals and per-interface) ----
-
-/// Total rx/tx in MiB for the last `since_minutes` minutes.
-pub async fn recent_totals(
+async fn usage_by(
     pool: &SqlitePool,
-    since_minutes: u32,
-) -> Result<(f64, f64, f64), sqlx::Error> {
-    let row = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
-        r#"
-        SELECT SUM(rx_bytes), SUM(tx_bytes)
-        FROM traffic
-        WHERE timestamp >= datetime('now', ?)
-        "#,
+    period: &str,
+    since: i64,
+    limit: u32,
+) -> Result<Vec<PeriodRow>, sqlx::Error> {
+    let rows: Vec<Sums> = sqlx::query_as(
+        "SELECT strftime(?, bucket, 'unixepoch', 'localtime') AS label,
+                SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
+         FROM interface_usage JOIN interfaces ON name = interface
+         WHERE counted AND bucket >= ?
+         GROUP BY label
+         ORDER BY label DESC
+         LIMIT ?",
     )
-    .bind(format!("-{} minutes", since_minutes))
-    .fetch_one(pool)
-    .await?;
-
-    let rx = row.0.unwrap_or(0) as f64 / MIB;
-    let tx = row.1.unwrap_or(0) as f64 / MIB;
-    Ok((rx, tx, rx + tx))
-}
-
-#[derive(Debug, Clone)]
-pub struct LiveInterfaceRow {
-    pub interface: String,
-    pub rx_mib: f64,
-    pub tx_mib: f64,
-    pub total_mib: f64,
-}
-
-#[derive(FromRow)]
-struct LiveAggRow {
-    interface: String,
-    rx: i64,
-    tx: i64,
-}
-
-/// Per-interface usage in MiB for the last `since_minutes` minutes.
-pub async fn recent_by_interface(
-    pool: &SqlitePool,
-    since_minutes: u32,
-) -> Result<Vec<LiveInterfaceRow>, sqlx::Error> {
-    let rows: Vec<LiveAggRow> = sqlx::query_as(
-        r#"
-        SELECT interface, SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
-        FROM traffic
-        WHERE timestamp >= datetime('now', ?)
-        GROUP BY interface
-        ORDER BY (rx + tx) DESC
-        "#,
-    )
-    .bind(format!("-{} minutes", since_minutes))
+    .bind(period)
+    .bind(since)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
-
-    let out = rows
-        .into_iter()
-        .map(|r| {
-            let rx_mib = r.rx as f64 / MIB;
-            let tx_mib = r.tx as f64 / MIB;
-            LiveInterfaceRow {
-                interface: r.interface,
-                rx_mib,
-                tx_mib,
-                total_mib: rx_mib + tx_mib,
-            }
-        })
-        .collect();
-    Ok(out)
-}
-
-// ---- Per-process history ----
-
-/// Accumulate a per-process byte delta into the current hour bucket (upsert).
-pub async fn save_process_delta(
-    db: impl sqlx::SqliteExecutor<'_>,
-    name: &str,
-    hour: &str,
-    rx_delta: i64,
-    tx_delta: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO process_traffic (process_name, hour, rx_bytes, tx_bytes) VALUES (?, ?, ?, ?)
-         ON CONFLICT (process_name, hour) DO UPDATE SET
-             rx_bytes = rx_bytes + excluded.rx_bytes,
-             tx_bytes = tx_bytes + excluded.tx_bytes",
-    )
-    .bind(name)
-    .bind(hour)
-    .bind(rx_delta)
-    .bind(tx_delta)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// Write a batch of per-process byte counts into one hour bucket, all or nothing.
-pub async fn save_process_deltas(
-    pool: &SqlitePool,
-    hour: &str,
-    counts: &crate::processes::ByteCounts,
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    for (name, (rx_bytes, tx_bytes)) in counts {
-        save_process_delta(&mut *tx, name, hour, *rx_bytes as i64, *tx_bytes as i64).await?;
-    }
-    tx.commit().await
-}
-
-/// Remove process history older than 12 months.
-pub async fn prune_process_history(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM process_traffic WHERE hour < datetime('now', '-12 months')")
-        .execute(pool)
-        .await?;
-    Ok(())
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProcessPeriodRow {
+pub struct ProcessRow {
     pub name: String,
     pub rx_mib: f64,
     pub tx_mib: f64,
     pub total_mib: f64,
 }
 
-#[derive(FromRow)]
-struct ProcessAggRow {
-    process_name: String,
-    rx: i64,
-    tx: i64,
-}
-
-/// Total per-process usage in MiB for a time window (`since` is a SQLite
-/// time modifier such as "-1 hours", "-7 days", etc).
-pub async fn process_usage_since(
-    pool: &SqlitePool,
-    since: &str,
-) -> Result<Vec<ProcessPeriodRow>, sqlx::Error> {
-    let rows: Vec<ProcessAggRow> = sqlx::query_as(
-        r#"
-        SELECT process_name, SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
-        FROM process_traffic
-        WHERE hour >= datetime('now', ?)
-        GROUP BY process_name
-        ORDER BY (rx + tx) DESC
-        "#,
+/// Total usage per process since a point in Unix time, highest first.
+pub async fn process_usage(pool: &SqlitePool, since: i64) -> Result<Vec<ProcessRow>, sqlx::Error> {
+    let rows: Vec<Sums> = sqlx::query_as(
+        "SELECT process AS label, SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
+         FROM process_usage
+         WHERE bucket >= ?
+         GROUP BY process
+         ORDER BY rx + tx DESC",
     )
     .bind(since)
     .fetch_all(pool)
     .await?;
-
-    let out = rows
+    Ok(rows
         .into_iter()
-        .map(|r| {
-            let rx_mib = r.rx as f64 / MIB;
-            let tx_mib = r.tx as f64 / MIB;
-            ProcessPeriodRow {
-                name: r.process_name,
-                rx_mib,
-                tx_mib,
-                total_mib: rx_mib + tx_mib,
-            }
+        .map(|s| ProcessRow {
+            name: s.label,
+            rx_mib: s.rx as f64 / MIB,
+            tx_mib: s.tx as f64 / MIB,
+            total_mib: (s.rx + s.tx) as f64 / MIB,
         })
-        .collect();
-    Ok(out)
+        .collect())
 }

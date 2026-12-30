@@ -4,6 +4,9 @@
 > each process's first minute, and lost processes that lived under a minute entirely. Samplers
 > now add counted bytes to `ProcessSnapshot::pending`, which the recorder drains every 60s and
 > on shutdown. The "Process recorder" steps and "Final-chunk loss" limitation below are obsolete.
+>
+> Usage is now stored in one-minute buckets that are merged into local hours after two days
+> (`src/db.rs`), so the data model below and the "Hourly resolution" limitation are too.
 
 ## Overview
 

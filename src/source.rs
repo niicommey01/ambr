@@ -1,7 +1,10 @@
 //! Where the TUI gets recorded data: from a daemon, or from its own recorder.
 
-use ambr::{db, process_recorder, processes, recorder};
-use std::time::Duration;
+use ambr::{
+    db,
+    recorder::{self, Recorder},
+};
+use std::sync::Arc;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -14,8 +17,9 @@ pub enum Source {
 /// Records in this process, for as long as the TUI is open.
 pub struct Local {
     runtime: tokio::runtime::Runtime,
-    pool: sqlx::SqlitePool,
-    pending: processes::PendingBytes,
+    recorder: Arc<Recorder>,
+    /// Held while recording.
+    _lock: Option<std::fs::File>,
     label: &'static str,
 }
 
@@ -32,21 +36,29 @@ impl Source {
         #[cfg(not(unix))]
         let label = "recording while open";
 
+        let path = ambr::default_db_path()?;
+        // If another ambr is already recording here, only display: both adding to the
+        // same totals would double them.
+        let lock = recorder::lock(&path)?;
+        let label = match lock {
+            Some(_) => label,
+            None => "recorded by another open ambr",
+        };
+
         let runtime = crate::runtime()?;
-        let pool = runtime.block_on(db::open(&ambr::default_db_path()?))?;
-        let pool_rec = pool.clone();
-        runtime.spawn(async move {
-            let _ = recorder::run_recorder(pool_rec, 10).await;
-        });
-        let pending = processes::spawn_process_sampler(Duration::from_millis(200));
-        let (pool_pr, pending_pr) = (pool.clone(), pending.clone());
-        runtime.spawn(async move {
-            let _ = process_recorder::run_process_recorder(pool_pr, pending_pr).await;
-        });
+        let pool = runtime.block_on(db::open(&path))?;
+        let recorder = {
+            // `start` spawns onto the current runtime.
+            let _guard = runtime.enter();
+            match lock {
+                Some(_) => Recorder::start(pool),
+                None => Arc::new(Recorder::display_only(pool)),
+            }
+        };
         Ok(Source::Local(Local {
             runtime,
-            pool,
-            pending,
+            recorder,
+            _lock: lock,
             label,
         }))
     }
@@ -64,17 +76,15 @@ impl Source {
         match self {
             #[cfg(unix)]
             Source::Daemon(client) => client.history(),
-            Source::Local(l) => Ok(l.runtime.block_on(db::history(&l.pool))?),
+            Source::Local(l) => Ok(l.runtime.block_on(l.recorder.history())?),
         }
     }
 
-    pub fn processes(&mut self, hours: u32) -> Result<Vec<db::ProcessPeriodRow>, Error> {
+    pub fn processes(&mut self, hours: u32) -> Result<Vec<db::ProcessRow>, Error> {
         match self {
             #[cfg(unix)]
             Source::Daemon(client) => client.processes(hours),
-            Source::Local(l) => Ok(l.runtime.block_on(process_recorder::recent_processes(
-                &l.pool, &l.pending, hours,
-            ))?),
+            Source::Local(l) => Ok(l.runtime.block_on(l.recorder.process_usage(hours))?),
         }
     }
 
@@ -83,9 +93,7 @@ impl Source {
         match self {
             #[cfg(unix)]
             Source::Daemon(_) => Ok(()),
-            Source::Local(l) => Ok(l
-                .runtime
-                .block_on(process_recorder::flush(&l.pool, &l.pending))?),
+            Source::Local(l) => Ok(l.runtime.block_on(l.recorder.flush())?),
         }
     }
 }

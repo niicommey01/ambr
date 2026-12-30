@@ -12,11 +12,10 @@ npcap = ["dep:pnet"]  # Windows only: per-process capture. The binary then needs
 members = ["ambr-ebpf"]
 
 [dependencies]
-chrono = "0.4.44"
 crossterm = "0.29.0"
 dirs = "5.0"
 ratatui = "0.30.0"
-sqlx = { version = "0.8.6", features = ["runtime-tokio", "sqlite", "macros", "chrono"] }
+sqlx = { version = "0.8.6", features = ["runtime-tokio", "sqlite", "macros"] }
 sysinfo = "0.38.2"
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "net", "io-util", "time", "signal", "macros"] }
 serde = { version = "1", features = ["derive"] }

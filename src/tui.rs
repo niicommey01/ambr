@@ -34,7 +34,7 @@ struct App {
     // Live tab: totals since this ambr session started.
     live: LiveCounter,
     // Process History tab: per-process totals for the selected window.
-    process_history: Vec<db::ProcessPeriodRow>,
+    process_history: Vec<db::ProcessRow>,
     process_range: usize,
 }
 
@@ -222,7 +222,9 @@ fn ui(frame: &mut Frame, app: &App) {
 }
 
 fn render_live(frame: &mut Frame, area: Rect, app: &App) {
-    let (rxs, txs, totals) = app.live.total_mib();
+    let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    let (rx, tx) = app.live.total();
+    let (rxs, txs, totals) = (mib(rx), mib(tx), mib(rx + tx));
 
     let lines = vec![
         Line::from(""),
@@ -307,18 +309,21 @@ fn render_live(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     theme::BG
                 };
+                // Fade interfaces whose traffic is not in the total.
+                let style = |color| {
+                    let color = if r.counted { color } else { theme::HINT };
+                    Style::default().fg(color).bg(bg)
+                };
+                let name = if r.counted {
+                    r.name.clone()
+                } else {
+                    format!("{} *", r.name)
+                };
                 Row::new(vec![
-                    Cell::from(Span::styled(
-                        r.interface.clone(),
-                        Style::default().fg(theme::HEADER),
-                    ))
-                    .style(Style::default().bg(bg)),
-                    Cell::from(format!("{:.2}", r.rx_mib))
-                        .style(Style::default().fg(theme::RX).bg(bg)),
-                    Cell::from(format!("{:.2}", r.tx_mib))
-                        .style(Style::default().fg(theme::TX).bg(bg)),
-                    Cell::from(format!("{:.2}", r.total_mib))
-                        .style(Style::default().fg(theme::TOTAL).bg(bg)),
+                    Cell::from(name).style(style(theme::HEADER)),
+                    Cell::from(format!("{:.2}", mib(r.rx))).style(style(theme::RX)),
+                    Cell::from(format!("{:.2}", mib(r.tx))).style(style(theme::TX)),
+                    Cell::from(format!("{:.2}", mib(r.rx + r.tx))).style(style(theme::TOTAL)),
                 ])
             })
             .collect();
@@ -332,7 +337,7 @@ fn render_live(frame: &mut Frame, area: Rect, app: &App) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme::BORDER))
             .title(Span::styled(
-                " By interface (since start) ",
+                " By interface (since start)   * not in total, see Help ",
                 Style::default().fg(theme::TITLE),
             ));
         let table = Table::new(table_rows, widths)
@@ -503,6 +508,8 @@ fn render_help_tab(frame: &mut Frame, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  Live tab shows total MiB used since this ambr session started (by interface)."),
+        Line::from("  Totals leave out interfaces marked *: loopback stays on this machine, and VPN or"),
+        Line::from("  container traffic is already counted on the real link that carries it."),
         Line::from("  Process History tab shows per-process totals over a selectable window (↑↓)."),
         Line::from(""),
         Line::from(Span::styled(
