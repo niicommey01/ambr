@@ -1,6 +1,9 @@
-use sqlx::{FromRow, sqlite::SqlitePool};
+use sqlx::{sqlite::SqlitePool, FromRow};
 
 pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("PRAGMA journal_mode = WAL")
+        .execute(pool)
+        .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS traffic (
             id INTEGER PRIMARY KEY AUTOINCREMENT, 
@@ -12,6 +15,20 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS process_traffic (
+            process_name TEXT NOT NULL,
+            hour TEXT NOT NULL,
+            rx_bytes INTEGER NOT NULL,
+            tx_bytes INTEGER NOT NULL,
+            PRIMARY KEY (process_name, hour)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_process_traffic_hour ON process_traffic(hour)")
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -209,6 +226,89 @@ pub async fn recent_by_interface(
             let tx_mib = r.tx as f64 / MIB;
             LiveInterfaceRow {
                 interface: r.interface,
+                rx_mib,
+                tx_mib,
+                total_mib: rx_mib + tx_mib,
+            }
+        })
+        .collect();
+    Ok(out)
+}
+
+// ---- Per-process history ----
+
+/// Accumulate a per-process byte delta into the current hour bucket (upsert).
+pub async fn save_process_delta(
+    pool: &SqlitePool,
+    name: &str,
+    hour: &str,
+    rx_delta: i64,
+    tx_delta: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO process_traffic (process_name, hour, rx_bytes, tx_bytes) VALUES (?, ?, ?, ?)
+         ON CONFLICT (process_name, hour) DO UPDATE SET
+             rx_bytes = rx_bytes + excluded.rx_bytes,
+             tx_bytes = tx_bytes + excluded.tx_bytes",
+    )
+    .bind(name)
+    .bind(hour)
+    .bind(rx_delta)
+    .bind(tx_delta)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Remove process history older than 12 months.
+pub async fn prune_process_history(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM process_traffic WHERE hour < datetime('now', '-12 months')")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessPeriodRow {
+    pub name: String,
+    pub rx_mib: f64,
+    pub tx_mib: f64,
+    pub total_mib: f64,
+}
+
+#[derive(FromRow)]
+struct ProcessAggRow {
+    process_name: String,
+    rx: i64,
+    tx: i64,
+}
+
+/// Total per-process usage in MiB for a time window (`since` is a SQLite
+/// time modifier such as "-1 hours", "-7 days", etc).
+pub async fn process_usage_since(
+    pool: &SqlitePool,
+    since: &str,
+) -> Result<Vec<ProcessPeriodRow>, sqlx::Error> {
+    let rows: Vec<ProcessAggRow> = sqlx::query_as(
+        r#"
+        SELECT process_name, SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
+        FROM process_traffic
+        WHERE hour >= datetime('now', ?)
+        GROUP BY process_name
+        ORDER BY (rx + tx) DESC
+        "#,
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let rx_mib = r.rx as f64 / MIB;
+            let tx_mib = r.tx as f64 / MIB;
+            ProcessPeriodRow {
+                name: r.process_name,
                 rx_mib,
                 tx_mib,
                 total_mib: rx_mib + tx_mib,

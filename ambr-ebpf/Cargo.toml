@@ -1,0 +1,16 @@
+[package]
+name = "ambr-ebpf"
+version = "0.1.0"
+edition = "2021"
+description = "eBPF programs for ambr: per-process network traffic"
+
+[dependencies]
+aya-ebpf = "0.1"
+aya-log-ebpf = "0.1"
+
+[[bin]]
+name = "ambr"
+path = "src/main.rs"
+
+[build-dependencies]
+which = "4"

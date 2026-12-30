@@ -1,0 +1,20 @@
+# systemd user service for ambr daemon.
+# Install: mkdir -p ~/.config/systemd/user && cp contrib/ambr-daemon.service ~/.config/systemd/user/
+# Enable:  systemctl --user enable ambr-daemon
+# Start:   systemctl --user start ambr-daemon
+# Logs:    journalctl --user -u ambr-daemon -f
+
+[Unit]
+Description=ambr network monitor daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ambr daemon
+# Or use the full path to your ambr binary, e.g.:
+# ExecStart=/usr/local/bin/ambr daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

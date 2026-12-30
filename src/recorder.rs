@@ -22,7 +22,9 @@ pub async fn run_recorder(
                 let tx_delta = tx.saturating_sub(prev_tx) as i64;
 
                 if rx_delta >= 0 && tx_delta >= 0 {
-                    let _ = db::save_delta(&pool, name, &rx_delta, &tx_delta).await;
+                    if let Err(e) = db::save_delta(&pool, name, &rx_delta, &tx_delta).await {
+                        eprintln!("ambr recorder: failed to save delta for {name}: {e}");
+                    }
                 }
             }
             last.insert(name.clone(), (rx, tx));

@@ -16,7 +16,7 @@ A **terminal user interface (TUI)** for monitoring network traffic. It records p
 
 ## Features
 
-- **Live tab** – Real-time traffic for the last 1 and 5 minutes (totals and per-interface). Updates every 1 second while you’re on the Live tab.
+- **Live tab** – Real-time traffic totals since this ambr session started (totals and per-interface). Updates every 200 ms while you’re on the Live tab.
 - **History tabs** – Aggregated usage in MiB:
   - **Hourly** – Last 24 hours (within 7 days)
   - **Daily** – Last 31 days
@@ -83,6 +83,18 @@ ambr.exe       # Windows (in PowerShell or cmd)
 
 You can run `ambr` from any directory; the database is stored in your user data directory (see Installation).
 
+### Daemon mode (Linux)
+
+You can run ambr as a background daemon so it keeps recording and serving data even when the TUI is closed:
+
+```bash
+ambr daemon
+```
+
+The daemon listens on a Unix socket (`$XDG_RUNTIME_DIR/ambr/ambr.sock` or `~/.local/share/ambr/ambr.sock`). When you run `ambr` (no arguments), it will try to connect to that socket first. If the daemon is running, the TUI will show live and process data from the daemon; otherwise it runs in standalone mode (recorder + samplers in the same process).
+
+To run the daemon as a system service, see `contrib/ambr-daemon.service`.
+
 ### Key bindings
 
 | Key        | Action              |
@@ -97,7 +109,7 @@ The hint bar at the bottom shows: `← → Tab │ q / Esc Quit`.
 
 ## Tabs and data
 
-- **Live** – Last 1 min and last 5 min totals (Rx ↓, Tx ↑, Total ◆) in MiB, plus a “By interface (last 1 min)” table. Refreshes every **1 second** on this tab.
+- **Live** – Totals since this ambr session started (Rx ↓, Tx ↑, Total ◆) in MiB, plus a “By interface (since start)” table. Refreshes every **200 ms** on this tab.
 - **Hourly / Daily / Weekly / Monthly** – Tables with columns: Period, Rx (MiB), Tx (MiB), Total (MiB). Data is refreshed when you switch to the tab (and once at startup).
 
 The recorder runs in the background and writes new samples every **10 seconds**. Live data is derived from these samples; history is aggregated from the same table.
@@ -108,7 +120,7 @@ The recorder runs in the background and writes new samples every **10 seconds**.
 
 - **Database path** – Stored in the user data directory (`~/.local/share/ambr/` on Linux, `~/Library/Application Support/ambr/` on macOS, `%LOCALAPPDATA%\ambr\` on Windows). The app creates the directory on first run.
 - **Recording interval** – 10 seconds (hardcoded in `src/main.rs`).
-- **Live refresh** – 1 second on the Live tab, 2 seconds when another tab is selected.
+- **Live refresh** – 200 ms on the Live tab, 1 second when another tab is selected.
 
 ---
 
@@ -121,6 +133,22 @@ git clone https://github.com/niicommey01/ambr.git
 cd ambr
 cargo build --release
 ```
+
+**Optional: eBPF (Linux)** – For more accurate per-process network attribution, you can build with the `ebpf` feature. This compiles the `ambr-ebpf` crate (kprobes on TCP/UDP send/recv) and requires the **nightly** toolchain and the BPF target:
+
+```bash
+cargo install bpf-linker
+rustup toolchain install nightly --component rust-src
+cargo build --release --features ebpf
+```
+
+To run the eBPF-based sampler you typically need **root** (or capabilities that allow loading/attaching BPF programs). A common starting point is:
+
+```bash
+sudo ./target/release/ambr daemon
+```
+
+The daemon and client work without eBPF; the current Linux process view uses `/proc` + raw packet capture. When `ebpf` is enabled, the daemon will try to use eBPF first and fall back automatically if eBPF can’t attach.
 
 Binary: `target/release/ambr` (or `ambr.exe` on Windows). To install into your PATH: `cargo install --path .`.
 

@@ -82,3 +82,79 @@ async fn test_usage_by_week() {
     let rows = db::usage_by_week(&pool, 8).await.unwrap();
     assert!(!rows.is_empty());
 }
+
+// ---- Per-process history ----
+
+async fn current_hour(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT strftime('%Y-%m-%d %H:00', 'now')")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_process_traffic_upsert() {
+    let pool = test_pool().await;
+    let hour = current_hour(&pool).await;
+
+    db::save_process_delta(&pool, "firefox", &hour, 1024, 2048)
+        .await
+        .unwrap();
+    db::save_process_delta(&pool, "firefox", &hour, 512, 256)
+        .await
+        .unwrap();
+
+    let rows = db::process_usage_since(&pool, "-1 hours").await.unwrap();
+    let row = rows.iter().find(|r| r.name == "firefox").unwrap();
+    let expected_rx = (1024 + 512) as f64 / MIB;
+    let expected_tx = (2048 + 256) as f64 / MIB;
+    assert!((row.rx_mib - expected_rx).abs() < 1e-6);
+    assert!((row.tx_mib - expected_tx).abs() < 1e-6);
+    assert!((row.total_mib - (expected_rx + expected_tx)).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn test_process_usage_since_order() {
+    let pool = test_pool().await;
+    let hour = current_hour(&pool).await;
+
+    db::save_process_delta(&pool, "small", &hour, 1000, 0)
+        .await
+        .unwrap();
+    db::save_process_delta(&pool, "large", &hour, 9000, 0)
+        .await
+        .unwrap();
+    db::save_process_delta(&pool, "medium", &hour, 4000, 0)
+        .await
+        .unwrap();
+
+    let rows = db::process_usage_since(&pool, "-1 hours").await.unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["large", "medium", "small"]);
+}
+
+#[tokio::test]
+async fn test_prune_process_history() {
+    let pool = test_pool().await;
+    let hour = current_hour(&pool).await;
+    let old_hour: String =
+        sqlx::query_scalar("SELECT strftime('%Y-%m-%d %H:00', 'now', '-13 months')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    db::save_process_delta(&pool, "recent", &hour, 100, 100)
+        .await
+        .unwrap();
+    db::save_process_delta(&pool, "old", &old_hour, 100, 100)
+        .await
+        .unwrap();
+
+    db::prune_process_history(&pool).await.unwrap();
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM process_traffic")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
