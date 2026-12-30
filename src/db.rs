@@ -4,6 +4,7 @@
 //! goes into one-minute buckets. [`compact`] merges those older than two days into one
 //! bucket per hour of local time, so recent windows are precise and the file stays small.
 
+use crate::date::Date;
 use crate::interfaces::{is_uplink, InterfaceDelta};
 use crate::processes::ByteCounts;
 use serde::{Deserialize, Serialize};
@@ -13,10 +14,9 @@ use sqlx::{
 };
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 /// How long to keep one-minute detail. Must cover the 24-hour views.
 const DETAIL_SECONDS: i64 = 48 * 3600;
-const MIB: f64 = 1024.0 * 1024.0;
 
 /// Start of the local hour containing `$t`. Not every time zone is a whole number of
 /// hours from UTC.
@@ -62,8 +62,10 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    sqlx::raw_sql(
-        "CREATE TABLE interfaces (
+    let mut upgraded = false;
+    if version < 1 {
+        sqlx::raw_sql(
+            "CREATE TABLE interfaces (
              name    TEXT PRIMARY KEY,
              counted INTEGER NOT NULL  -- whether its traffic belongs in totals
          ) WITHOUT ROWID;
@@ -81,10 +83,17 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
              tx_bytes INTEGER NOT NULL,
              PRIMARY KEY (bucket, process)
          ) WITHOUT ROWID;",
+        )
+        .execute(&mut *tx)
+        .await?;
+        upgraded = import_version_0(&mut tx).await?;
+    }
+    // Version 2 added settings.
+    sqlx::raw_sql(
+        "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID",
     )
     .execute(&mut *tx)
     .await?;
-    let upgraded = import_version_0(&mut tx).await?;
     sqlx::raw_sql(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
         .execute(&mut *tx)
         .await?;
@@ -264,102 +273,151 @@ pub async fn compact(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-#[derive(FromRow)]
-struct Sums {
-    label: String,
-    rx: i64,
-    tx: i64,
+/// Bytes received and transmitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, FromRow)]
+pub struct Usage {
+    #[sqlx(try_from = "i64")]
+    pub rx: u64,
+    #[sqlx(try_from = "i64")]
+    pub tx: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PeriodRow {
-    pub period: String,
-    pub rx_mib: f64,
-    pub tx_mib: f64,
-    pub total_mib: f64,
-}
-
-impl From<Sums> for PeriodRow {
-    fn from(s: Sums) -> Self {
-        Self {
-            period: s.label,
-            rx_mib: s.rx as f64 / MIB,
-            tx_mib: s.tx as f64 / MIB,
-            total_mib: (s.rx + s.tx) as f64 / MIB,
-        }
+impl Usage {
+    pub fn total(self) -> u64 {
+        self.rx + self.tx
     }
 }
 
-/// Rows for all the history tabs, newest first, in local time.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Usage over one hour, day, week or month.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromRow)]
+pub struct PeriodUsage {
+    /// Local start of the period: `YYYY-MM-DD HH:00`, or `YYYY-MM-DD`.
+    pub start: String,
+    #[sqlx(flatten)]
+    pub usage: Usage,
+}
+
+/// Usage by one app.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromRow)]
+pub struct AppUsage {
+    pub name: String,
+    #[sqlx(flatten)]
+    pub usage: Usage,
+}
+
+/// Usage by period, newest first, in local time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct History {
-    pub hourly: Vec<PeriodRow>,
-    pub daily: Vec<PeriodRow>,
-    pub weekly: Vec<PeriodRow>,
-    pub monthly: Vec<PeriodRow>,
+    pub hours: Vec<PeriodUsage>,
+    pub days: Vec<PeriodUsage>,
+    pub weeks: Vec<PeriodUsage>,
+    pub months: Vec<PeriodUsage>,
 }
 
 pub async fn history(pool: &SqlitePool, now: i64) -> Result<History, sqlx::Error> {
     let week_ago = now - 7 * 24 * 3600;
+    let day = "strftime('%Y-%m-%d', bucket, 'unixepoch', 'localtime')";
+    // The Monday on or before: go to the next Sunday, then back six days.
+    let week = "date(bucket, 'unixepoch', 'localtime', 'weekday 0', '-6 days')";
+    let month = "strftime('%Y-%m-01', bucket, 'unixepoch', 'localtime')";
+    let hour = "strftime('%Y-%m-%d %H:00', bucket, 'unixepoch', 'localtime')";
     Ok(History {
-        hourly: usage_by(pool, "%Y-%m-%d %H:00", week_ago, 24).await?,
-        daily: usage_by(pool, "%Y-%m-%d", 0, 31).await?,
-        // ISO weeks, which do not split at New Year.
-        weekly: usage_by(pool, "%G-W%V", 0, 12).await?,
-        monthly: usage_by(pool, "%Y-%m", 0, 12).await?,
+        hours: usage_by(pool, hour, week_ago, 24).await?,
+        days: usage_by(pool, day, 0, 31).await?,
+        weeks: usage_by(pool, week, 0, 12).await?,
+        months: usage_by(pool, month, 0, 12).await?,
     })
 }
 
 async fn usage_by(
     pool: &SqlitePool,
-    period: &str,
+    period: &'static str,
     since: i64,
     limit: u32,
-) -> Result<Vec<PeriodRow>, sqlx::Error> {
-    let rows: Vec<Sums> = sqlx::query_as(
-        "SELECT strftime(?, bucket, 'unixepoch', 'localtime') AS label,
-                SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
+) -> Result<Vec<PeriodUsage>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {period} AS start, SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
          FROM interface_usage JOIN interfaces ON name = interface
          WHERE counted AND bucket >= ?
-         GROUP BY label
-         ORDER BY label DESC
-         LIMIT ?",
-    )
-    .bind(period)
+         GROUP BY 1
+         ORDER BY 1 DESC
+         LIMIT ?"
+    ))
     .bind(since)
     .bind(limit)
     .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    .await
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProcessRow {
-    pub name: String,
-    pub rx_mib: f64,
-    pub tx_mib: f64,
-    pub total_mib: f64,
-}
-
-/// Total usage per process since a point in Unix time, highest first.
-pub async fn process_usage(pool: &SqlitePool, since: i64) -> Result<Vec<ProcessRow>, sqlx::Error> {
-    let rows: Vec<Sums> = sqlx::query_as(
-        "SELECT process AS label, SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
+/// Usage per app since a point in Unix time, highest first.
+pub async fn app_usage(pool: &SqlitePool, since: i64) -> Result<Vec<AppUsage>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT process AS name, SUM(rx_bytes) AS rx, SUM(tx_bytes) AS tx
          FROM process_usage
          WHERE bucket >= ?
          GROUP BY process
-         ORDER BY rx + tx DESC",
+         ORDER BY SUM(rx_bytes) + SUM(tx_bytes) DESC, process",
     )
     .bind(since)
     .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|s| ProcessRow {
-            name: s.label,
-            rx_mib: s.rx as f64 / MIB,
-            tx_mib: s.tx as f64 / MIB,
-            total_mib: (s.rx + s.tx) as f64 / MIB,
-        })
-        .collect())
+    .await
+}
+
+/// Usage of all interfaces that count, since a point in Unix time.
+pub async fn interface_total(pool: &SqlitePool, since: i64) -> Result<Usage, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(SUM(rx_bytes), 0) AS rx, COALESCE(SUM(tx_bytes), 0) AS tx
+         FROM interface_usage JOIN interfaces ON name = interface
+         WHERE counted AND bucket >= ?",
+    )
+    .bind(since)
+    .fetch_one(pool)
+    .await
+}
+
+/// The earliest recorded time from `since` on.
+pub async fn first_bucket(pool: &SqlitePool, since: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT MIN(bucket) FROM interface_usage WHERE bucket >= ?")
+        .bind(since)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn setting(pool: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Store a setting, or remove it.
+pub async fn set_setting(
+    pool: &SqlitePool,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let query = match value {
+        Some(value) => sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+            .bind(key)
+            .bind(value),
+        None => sqlx::query("DELETE FROM settings WHERE key = ?").bind(key),
+    };
+    query.execute(pool).await.map(|_| ())
+}
+
+/// The local date at a point in Unix time.
+pub async fn local_date(pool: &SqlitePool, time: i64) -> Result<Date, sqlx::Error> {
+    let text: String = sqlx::query_scalar("SELECT date(?, 'unixepoch', 'localtime')")
+        .bind(time)
+        .fetch_one(pool)
+        .await?;
+    Date::parse(&text).ok_or_else(|| error("SQLite returned an invalid date"))
+}
+
+/// When a local date begins, in Unix time.
+pub async fn local_midnight(pool: &SqlitePool, date: Date) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT CAST(strftime('%s', ?, 'utc') AS INTEGER)")
+        .bind(date.to_string())
+        .fetch_one(pool)
+        .await
 }

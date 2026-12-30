@@ -1,8 +1,8 @@
 //! Collects interface and process traffic in memory and saves it once a minute.
 
 use crate::interfaces::{InterfaceCounters, InterfaceDelta};
-use crate::processes::{add_counts, PendingBytes};
-use crate::{db, processes};
+use crate::processes::{add_counts, ByteCounts, PendingBytes};
+use crate::{budget, db, processes};
 use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// this much traffic.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const PROCESS_INTERVAL: Duration = Duration::from_millis(200);
+/// Queries save first so that they are up to date, but not more often than this.
+const QUERY_FLUSH_SECONDS: i64 = 5;
 
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {
@@ -35,6 +37,9 @@ pub struct Recorder {
     pool: sqlx::SqlitePool,
     interfaces: Mutex<Interfaces>,
     processes: PendingBytes,
+    /// Process traffic taken from `processes` since this recorder started. Only changed
+    /// while `processes` is locked, so that the two always add up.
+    taken: Mutex<ByteCounts>,
     display_only: bool,
 }
 
@@ -44,6 +49,8 @@ struct Interfaces {
     pending: Vec<InterfaceDelta>,
     /// When everything counted so far was last taken for saving.
     last_flush: i64,
+    /// When a query last caused a flush.
+    last_query: i64,
 }
 
 impl Interfaces {
@@ -76,8 +83,10 @@ impl Recorder {
                 counters: InterfaceCounters::new(),
                 pending: Vec::new(),
                 last_flush: now(),
+                last_query: 0,
             }),
             processes,
+            taken: Mutex::default(),
             display_only: false,
         }
     }
@@ -144,7 +153,13 @@ impl Recorder {
         let processes = self
             .processes
             .lock()
-            .map(|mut p| std::mem::take(&mut *p))
+            .map(|mut p| {
+                let counts = std::mem::take(&mut *p);
+                if let Ok(mut taken) = self.taken.lock() {
+                    add_counts(&mut taken, counts.clone());
+                }
+                counts
+            })
             .unwrap_or_default();
         if interfaces.is_empty() && processes.is_empty() {
             return Ok(());
@@ -155,24 +170,69 @@ impl Recorder {
             if let Ok(mut guard) = self.interfaces.lock() {
                 guard.add(interfaces);
             }
-            if let Ok(mut guard) = self.processes.lock() {
-                add_counts(&mut guard, processes);
+            if let (Ok(mut pending), Ok(mut taken)) = (self.processes.lock(), self.taken.lock()) {
+                for (name, (rx, tx)) in &processes {
+                    if let Some(total) = taken.get_mut(name) {
+                        total.0 -= rx;
+                        total.1 -= tx;
+                    }
+                }
+                add_counts(&mut pending, processes);
             }
         }
         result
     }
 
-    /// Usage by hour, day, week and month, up to this moment.
-    pub async fn history(&self) -> Result<db::History, sqlx::Error> {
-        self.flush().await?;
+    async fn prepare_query(&self) -> Result<(), sqlx::Error> {
         reload_time_zone();
+        let recent = self.interfaces.lock().is_ok_and(|mut i| {
+            let recent = (0..QUERY_FLUSH_SECONDS).contains(&(now() - i.last_query));
+            if !recent {
+                i.last_query = now();
+            }
+            recent
+        });
+        if recent {
+            return Ok(());
+        }
+        self.flush().await
+    }
+
+    /// Usage by hour, day, week and month.
+    pub async fn history(&self) -> Result<db::History, sqlx::Error> {
+        self.prepare_query().await?;
         db::history(&self.pool, now()).await
     }
 
-    /// Usage by process over the last `hours` hours, up to this moment.
-    pub async fn process_usage(&self, hours: u32) -> Result<Vec<db::ProcessRow>, sqlx::Error> {
+    /// Usage over the last `hours` hours: per app, and in total.
+    pub async fn apps(&self, hours: u32) -> Result<(Vec<db::AppUsage>, db::Usage), sqlx::Error> {
+        self.prepare_query().await?;
+        let since = now() - i64::from(hours) * 3600;
+        Ok((
+            db::app_usage(&self.pool, since).await?,
+            db::interface_total(&self.pool, since).await?,
+        ))
+    }
+
+    /// Running byte counts per app, for working out current speeds.
+    pub fn live_apps(&self) -> ByteCounts {
+        let Ok(pending) = self.processes.lock() else {
+            return ByteCounts::new();
+        };
+        let mut counts = self.taken.lock().map(|t| t.clone()).unwrap_or_default();
+        add_counts(&mut counts, pending.clone());
+        counts
+    }
+
+    pub async fn budget(&self) -> Result<Option<budget::Status>, sqlx::Error> {
+        self.prepare_query().await?;
+        budget::status(&self.pool, now()).await
+    }
+
+    pub async fn set_budget(&self, request: Option<budget::Request>) -> Result<(), sqlx::Error> {
+        reload_time_zone();
         self.flush().await?;
-        db::process_usage(&self.pool, now() - i64::from(hours) * 3600).await
+        budget::set(&self.pool, request, now()).await
     }
 }
 

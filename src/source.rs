@@ -1,7 +1,10 @@
-//! Where the TUI gets recorded data: from a daemon, or from its own recorder.
+//! Where the interface gets recorded data: from a daemon, or from its own recorder.
 
+#[cfg(unix)]
+use ambr::daemon::{Client, Connect, Request, Response};
+use ambr::processes::ByteCounts;
 use ambr::{
-    db,
+    budget, db,
     recorder::{self, Recorder},
 };
 use std::sync::Arc;
@@ -10,11 +13,11 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub enum Source {
     #[cfg(unix)]
-    Daemon(ambr::daemon::Client),
+    Daemon(Client),
     Local(Local),
 }
 
-/// Records in this process, for as long as the TUI is open.
+/// Reads the database in this process, and usually records into it.
 pub struct Local {
     runtime: tokio::runtime::Runtime,
     recorder: Arc<Recorder>,
@@ -23,28 +26,42 @@ pub struct Local {
     label: &'static str,
 }
 
+/// Send a request to the daemon and unwrap the matching reply.
+#[cfg(unix)]
+macro_rules! ask {
+    ($client:expr, $request:expr, $reply:pat => $value:expr) => {
+        match $client.call(&$request)? {
+            $reply => Ok($value),
+            _ => Err("unexpected reply from the daemon".into()),
+        }
+    };
+}
+
 impl Source {
-    pub fn open() -> Result<Self, Error> {
+    /// Connect to a daemon. If there is none, open the database here, and record into it
+    /// for as long as this is open if `record` is set.
+    pub fn open(record: bool) -> Result<Self, Error> {
+        #[allow(unused_mut)]
+        let mut label = "records only while open";
         #[cfg(unix)]
-        let label = match ambr::daemon::Client::connect() {
-            ambr::daemon::Connect::Ready(client) => return Ok(Source::Daemon(client)),
-            ambr::daemon::Connect::Denied => {
-                "no access to the daemon: run sudo ambr service install"
+        match Client::connect() {
+            Connect::Ready(client) => return Ok(Source::Daemon(client)),
+            Connect::Mismatch => {
+                return Err("the background service is a different version of ambr.\n\
+                     Update it with: sudo ambr service install (using the newer ambr)"
+                    .into())
             }
-            ambr::daemon::Connect::NotRunning => "recording while open",
-        };
-        #[cfg(not(unix))]
-        let label = "recording while open";
+            Connect::Denied => label = "no access to the service",
+            Connect::NotRunning => {}
+        }
 
         let path = ambr::default_db_path()?;
         // If another ambr is already recording here, only display: both adding to the
         // same totals would double them.
-        let lock = recorder::lock(&path)?;
-        let label = match lock {
-            Some(_) => label,
-            None => "recorded by another open ambr",
-        };
-
+        let lock = if record { recorder::lock(&path)? } else { None };
+        if record && lock.is_none() {
+            label = "recorded by another ambr";
+        }
         let runtime = crate::runtime()?;
         let pool = runtime.block_on(db::open(&path))?;
         let recorder = {
@@ -63,28 +80,56 @@ impl Source {
         }))
     }
 
-    /// Short description for the status bar.
-    pub fn label(&self) -> &'static str {
+    /// Short description of how recording works, and whether it is always on.
+    pub fn label(&self) -> (&'static str, bool) {
         match self {
             #[cfg(unix)]
-            Source::Daemon(_) => "daemon",
-            Source::Local(local) => local.label,
+            Source::Daemon(_) => ("recording", true),
+            Source::Local(local) => (local.label, false),
         }
     }
 
     pub fn history(&mut self) -> Result<db::History, Error> {
         match self {
             #[cfg(unix)]
-            Source::Daemon(client) => client.history(),
+            Source::Daemon(c) => ask!(c, Request::History, Response::History(h) => h),
             Source::Local(l) => Ok(l.runtime.block_on(l.recorder.history())?),
         }
     }
 
-    pub fn processes(&mut self, hours: u32) -> Result<Vec<db::ProcessRow>, Error> {
+    /// Usage over the last `hours` hours: per app, and in total.
+    pub fn apps(&mut self, hours: u32) -> Result<(Vec<db::AppUsage>, db::Usage), Error> {
         match self {
             #[cfg(unix)]
-            Source::Daemon(client) => client.processes(hours),
-            Source::Local(l) => Ok(l.runtime.block_on(l.recorder.process_usage(hours))?),
+            Source::Daemon(c) => {
+                ask!(c, Request::Apps { hours }, Response::Apps(apps, total) => (apps, total))
+            }
+            Source::Local(l) => Ok(l.runtime.block_on(l.recorder.apps(hours))?),
+        }
+    }
+
+    pub fn live_apps(&mut self) -> Result<ByteCounts, Error> {
+        match self {
+            #[cfg(unix)]
+            Source::Daemon(c) => ask!(c, Request::LiveApps, Response::LiveApps(counts) => counts),
+            Source::Local(l) => Ok(l.recorder.live_apps()),
+        }
+    }
+
+    pub fn budget(&mut self) -> Result<Option<budget::Status>, Error> {
+        match self {
+            #[cfg(unix)]
+            Source::Daemon(c) => ask!(c, Request::Budget, Response::Budget(status) => status),
+            Source::Local(l) => Ok(l.runtime.block_on(l.recorder.budget())?),
+        }
+    }
+
+    /// Set the budget, or remove it.
+    pub fn set_budget(&mut self, budget: Option<budget::Request>) -> Result<(), Error> {
+        match self {
+            #[cfg(unix)]
+            Source::Daemon(c) => ask!(c, Request::SetBudget(budget), Response::Done => ()),
+            Source::Local(l) => Ok(l.runtime.block_on(l.recorder.set_budget(budget))?),
         }
     }
 

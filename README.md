@@ -1,29 +1,24 @@
 # ambr
 
-A **terminal user interface (TUI)** for monitoring network traffic. It records per-interface usage in the background and shows live and historical data (hourly, daily, weekly, monthly) in MiB, with a networking-style color scheme.
+Know where your data goes. ambr is a small **terminal app** that records network usage by app and by interface, shows what is using the network right now, and tells you whether your data plan will last.
 
 ### Screenshots
 
-| Live | Hourly | Daily |
-|------|--------|-------|
-| ![Live tab](.github/assets/live_tab_screenshot.png) | ![Hourly tab](.github/assets/hourly_screenshot.png) | ![Daily tab](.github/assets/daily_screenshot.png) |
+Sample data:
 
-| Weekly | Monthly |
-|--------|---------|
-| ![Weekly tab](.github/assets/weekly_screenshot.png) | ![Monthly tab](.github/assets/monthly_screenshot.png) |
+| Budget | Usage | Apps |
+|--------|-------|------|
+| ![Budget tab](.github/assets/budget.png) | ![Usage tab](.github/assets/usage.png) | ![Apps tab](.github/assets/apps.png) |
 
 ---
 
 ## Features
 
-- **Live tab** – Real-time traffic totals since this ambr session started (totals and per-interface). Updates every 200 ms while you’re on the Live tab.
-- **History tabs** – Aggregated usage in MiB:
-  - **Hourly** – Last 24 hours (within 7 days)
-  - **Daily** – Last 31 days
-  - **Weekly** – Last 12 weeks
-  - **Monthly** – Last 12 months
-- **Background recording** – Network counters are sampled continuously and saved to SQLite every minute, so history is built automatically.
-- **Per-interface breakdown** – Live view includes a table of each interface (e.g. `wlan0`, `eth0`, `lo`) with Rx, Tx, and total MiB.
+- **Now** – Current speed, with a graph, and which apps and interfaces are behind it. Updates every second.
+- **Usage** – History by hour, day, week and month.
+- **Apps** – Usage per app over the last hour, 24 hours, 7, 30 or 90 days, and how much of all traffic could be matched to an app.
+- **Budget** – Set your plan's limit and reset day to see what is left, how much you can use each day, and when you would run out at your current pace.
+- **Small** – A 2.5 MB program. With the service installed, the interface and the service each use around 5 MB of memory.
 - **Cross-platform** – Runs on Linux, macOS, and Windows (Rust + `sysinfo` + `crossterm`/`ratatui`).
 
 ---
@@ -92,11 +87,11 @@ Without a daemon, ambr records only while it is open, and seeing traffic per pro
 sudo ./ambr service install
 ```
 
-Then run `ambr` as your normal user. The status bar shows `daemon` when it is connected.
+Then run `ambr` as your normal user. The top right corner shows a green `● recording` when it is connected.
 
 The command copies ambr to `/usr/local/bin`, starts a systemd service with only the privileges it needs, and copies any history you already have. Data is kept in `/var/lib/ambr`.
 
-Usage history is private, so only root and the user who ran `sudo` can read it. To give another user access, have them run the same command. To update, run it again from the new version.
+Usage history is private, so only root and the user who ran `sudo` can read it. To give another user access, have them run the same command. To update, run it again from the new version; the interface and the service must be the same version.
 
 `sudo ambr service uninstall` removes the service and keeps your history.
 
@@ -110,32 +105,48 @@ Run without `sudo`, the daemon records interfaces only, and serves just the user
 
 ### Key bindings
 
-| Key        | Action              |
-|-----------|---------------------|
-| **Tab** / **→** | Next tab (Live → Hourly → Daily → Weekly → Monthly) |
-| **←**     | Previous tab        |
-| **q** / **Esc** | Quit              |
-
-The hint bar at the bottom shows: `← → Tab │ q / Esc Quit`.
+| Key | Action |
+|-----|--------|
+| **←** **→**, **Tab**, **1**–**4** | Switch tabs |
+| **h** **d** **w** **m** | Usage by hour, day, week or month |
+| **Space** | Next period or time range |
+| **↑** **↓**, **PgUp** **PgDn** | Scroll |
+| **e** | Set or change the budget (on the Budget tab) |
+| **?** | Help |
+| **q**, **Esc** | Quit |
 
 ---
 
-## Tabs and data
+## Data budget
 
-- **Live** – Totals since this ambr session started (Rx ↓, Tx ↑, Total ◆) in MiB, plus a “By interface (since start)” table. Refreshes every **200 ms** on this tab.
-- **Hourly / Daily / Weekly / Monthly** – Tables with columns: Period, Rx (MiB), Tx (MiB), Total (MiB), in your local time. Weeks are ISO weeks, starting on Monday.
-- **Process History** – Usage per process over the last hour, 24 hours, 7, 30 or 90 days.
+Press **e** on the Budget tab, or use the command line:
 
-**What counts towards totals** – Only real network links: Wi-Fi, Ethernet, mobile and tethering. Loopback traffic never leaves your machine, and VPN, container and bridge traffic is already counted on the link that carries it. The Live tab still lists those interfaces, marked `*`.
+```bash
+ambr budget set 50GB 14        # 50 GB, resetting on day 14 of each month
+ambr budget set 50GB 30d 12GB  # every 30 days from today, with 12 GB already used
+ambr budget                    # show it
+ambr budget clear
+```
 
-Traffic is saved once a minute, and whenever you open a history tab. After two days, minutes are merged into hours to keep the database small. Interface history is kept indefinitely and process history for 12 months.
+The forecast uses your average over the last 7 days, and appears after a day of recording. `▲ even pace` marks where usage would be if spread evenly over the cycle.
+
+ambr only measures the computer it runs on. If other devices share the plan, enter the amount your provider reports as "used so far"; it applies until the next reset. With the service, everyone who has access to it shares one budget.
+
+---
+
+## How it counts
+
+**Units** – Decimal, as internet providers use: 1 GB is 1000 MB. Times are local, and weeks start on Monday.
+
+**What counts towards totals** – Only real network links: Wi-Fi, Ethernet, mobile and tethering. Loopback traffic never leaves your machine, and VPN, container and bridge traffic is already counted on the link that carries it. The Now tab still lists those interfaces, marked "not in total".
+
+Traffic is saved once a minute, and while you look at recorded data. After two days, minutes are merged into hours to keep the database small. Interface history is kept indefinitely and process history for 12 months.
 
 ---
 
 ## Configuration
 
 - **Database path** – Stored in the user data directory (`~/.local/share/ambr/` on Linux, `~/Library/Application Support/ambr/` on macOS, `%LOCALAPPDATA%\ambr\` on Windows). The app creates the directory on first run.
-- **Refresh** – every 200 ms on the Live tab; other tabs reload when opened and once a minute.
 
 ---
 
@@ -224,16 +235,18 @@ cargo clippy
 ambr/
 ├── src/
 │   ├── main.rs              # Command line
-│   ├── tui.rs               # Interface
-│   ├── source.rs            # Where the TUI gets data: a daemon, or its own recorder
+│   ├── ui/                  # Interface: state and keys, drawing, tests
+│   ├── source.rs            # Where the interface gets data: a daemon, or its own recorder
 │   ├── daemon.rs            # Daemon, and the client that talks to it
 │   ├── service.rs           # systemd service install/uninstall
-│   ├── live.rs              # Totals for the Live tab
+│   ├── live.rs              # Current speeds
+│   ├── budget.rs            # Data budgets and forecasts
 │   ├── recorder.rs          # Collects both and saves them every minute
 │   ├── processes/           # Per-process byte counting (packet capture, per OS)
 │   ├── ebpf.rs              # Per-process byte counting (eBPF)
 │   ├── interfaces.rs        # Interface counters, and which ones count towards totals
-│   └── db.rs                # SQLite schema and queries
+│   ├── db.rs                # SQLite schema and queries
+│   └── date.rs, format.rs   # Dates and sizes
 ├── ambr-ebpf/               # Kernel side of the eBPF counter
 ├── contrib/ambr.service     # systemd unit
 ├── tests/

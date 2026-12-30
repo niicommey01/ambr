@@ -6,8 +6,9 @@
 //! Each message is a little-endian `u32` length followed by that much JSON. The client
 //! sends a [`Request`] and gets one [`Response`] back.
 
-use crate::db;
+use crate::processes::ByteCounts;
 use crate::recorder::{self, Recorder};
+use crate::{budget, db};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -22,23 +23,36 @@ use tokio::signal::unix::{signal, SignalKind};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const SYSTEM_SOCKET: &str = "/var/run/ambr/ambr.sock";
+/// Increase whenever a message changes.
+const PROTOCOL: u32 = 2;
 const MAX_REQUEST: usize = 4 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Request {
+    /// Always the first request, so that mismatched versions are noticed.
+    Hello,
     History,
-    /// Per-process totals over the last `hours` hours.
-    Processes {
+    /// Usage over the last `hours` hours, per app and in total.
+    Apps {
         hours: u32,
     },
+    /// Running byte counts per app.
+    LiveApps,
+    Budget,
+    SetBudget(Option<budget::Request>),
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Response {
+    /// The daemon's [`PROTOCOL`].
+    Hello(u32),
     History(db::History),
-    Processes(Vec<db::ProcessRow>),
+    Apps(Vec<db::AppUsage>, db::Usage),
+    LiveApps(ByteCounts),
+    Budget(Option<budget::Status>),
+    Done,
     /// This user may not read the daemon's data.
     Denied,
     Error(String),
@@ -162,9 +176,17 @@ impl Server {
 
     async fn answer(&self, request: Request) -> Result<Response, sqlx::Error> {
         Ok(match request {
+            Request::Hello => Response::Hello(PROTOCOL),
             Request::History => Response::History(self.recorder.history().await?),
-            Request::Processes { hours } => {
-                Response::Processes(self.recorder.process_usage(hours).await?)
+            Request::Apps { hours } => {
+                let (apps, total) = self.recorder.apps(hours).await?;
+                Response::Apps(apps, total)
+            }
+            Request::LiveApps => Response::LiveApps(self.recorder.live_apps()),
+            Request::Budget => Response::Budget(self.recorder.budget().await?),
+            Request::SetBudget(request) => {
+                self.recorder.set_budget(request).await?;
+                Response::Done
             }
         })
     }
@@ -190,6 +212,8 @@ pub enum Connect {
     Ready(Client),
     /// A system daemon is running, but this user may not read from it.
     Denied,
+    /// The daemon is a different version of ambr.
+    Mismatch,
     NotRunning,
 }
 
@@ -200,9 +224,10 @@ impl Client {
         let paths = [Some(PathBuf::from(SYSTEM_SOCKET)), user_socket_path()];
         for path in paths.into_iter().flatten() {
             let mut client = Client { path, stream: None };
-            match client.call(&Request::Processes { hours: 1 }) {
+            match client.exchange(&Request::Hello) {
+                Ok(Response::Hello(PROTOCOL)) => return Connect::Ready(client),
                 Ok(Response::Denied) => denied = true,
-                Ok(_) => return Connect::Ready(client),
+                Ok(_) => return Connect::Mismatch,
                 Err(_) => {}
             }
         }
@@ -213,23 +238,18 @@ impl Client {
         }
     }
 
-    pub fn history(&mut self) -> Result<db::History, Error> {
-        match self.call(&Request::History)? {
-            Response::History(history) => Ok(history),
-            other => Err(unexpected(other)),
+    /// Send a request, turning refusals and failures into errors.
+    pub fn call(&mut self, request: &Request) -> Result<Response, Error> {
+        match self.exchange(request)? {
+            Response::Denied => Err("daemon refused access".into()),
+            Response::Error(e) => Err(e.into()),
+            response => Ok(response),
         }
     }
 
-    pub fn processes(&mut self, hours: u32) -> Result<Vec<db::ProcessRow>, Error> {
-        match self.call(&Request::Processes { hours })? {
-            Response::Processes(rows) => Ok(rows),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    fn call(&mut self, request: &Request) -> Result<Response, Error> {
+    fn exchange(&mut self, request: &Request) -> Result<Response, Error> {
         if let Some(stream) = &mut self.stream {
-            if let Ok(response) = exchange(stream, request) {
+            if let Ok(response) = send(stream, request) {
                 return Ok(response);
             }
             // The daemon may have restarted: try once more on a new connection.
@@ -239,13 +259,13 @@ impl Client {
         stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
         stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
         let response =
-            exchange(&mut stream, request).map_err(|e| format!("daemon not responding: {e}"))?;
+            send(&mut stream, request).map_err(|e| format!("daemon not responding: {e}"))?;
         self.stream = Some(stream);
         Ok(response)
     }
 }
 
-fn exchange<T: DeserializeOwned>(stream: &mut StdUnixStream, request: &Request) -> io::Result<T> {
+fn send<T: DeserializeOwned>(stream: &mut StdUnixStream, request: &Request) -> io::Result<T> {
     stream.write_all(&encode(request)?)?;
     let mut len = [0; 4];
     stream.read_exact(&mut len)?;
@@ -256,14 +276,6 @@ fn exchange<T: DeserializeOwned>(stream: &mut StdUnixStream, request: &Request) 
     let mut buf = vec![0; len];
     stream.read_exact(&mut buf)?;
     Ok(serde_json::from_slice(&buf)?)
-}
-
-fn unexpected(response: Response) -> Error {
-    match response {
-        Response::Denied => "daemon refused access".into(),
-        Response::Error(e) => e.into(),
-        _ => "unexpected reply from daemon".into(),
-    }
 }
 
 #[cfg(test)]
@@ -313,16 +325,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn client_reads_history_and_unsaved_processes() {
+    async fn client_reads_history_and_unsaved_apps() {
         let (mut client, path) = start(true, "read").await;
         let rows = tokio::task::spawn_blocking(move || {
-            assert_eq!(client.history().unwrap().hourly.len(), 1);
-            client.processes(24).unwrap()
+            let Response::History(h) = client.call(&Request::History).unwrap() else {
+                panic!("wrong reply");
+            };
+            assert_eq!(h.hours.len(), 1);
+            match client.call(&Request::Apps { hours: 24 }).unwrap() {
+                Response::Apps(apps, _) => apps,
+                _ => panic!("wrong reply"),
+            }
         })
         .await
         .unwrap();
         assert_eq!(rows[0].name, "curl");
-        assert_eq!(rows[0].rx_mib, 1.0);
+        assert_eq!(rows[0].usage.rx, 1024 * 1024);
         // A second daemon must not take over a live socket.
         assert!(bind(&path).is_err());
         std::fs::remove_file(path).unwrap();
@@ -331,7 +349,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn client_reports_denied() {
         let (mut client, path) = start(false, "denied").await;
-        let result = tokio::task::spawn_blocking(move || client.processes(1)).await;
+        let result = tokio::task::spawn_blocking(move || client.call(&Request::History)).await;
         assert_eq!(
             result.unwrap().unwrap_err().to_string(),
             "daemon refused access"

@@ -40,24 +40,33 @@ async fn check() {
     // The result must be the same before and after minutes are merged into hours.
     for _ in 0..2 {
         let h = db::history(&pool, midnight + 3600).await.unwrap();
-        let rows = |rows: Vec<db::PeriodRow>| -> Vec<(String, f64)> {
-            rows.into_iter().map(|r| (r.period, r.rx_mib)).collect()
+        let rows = |rows: Vec<db::PeriodUsage>| -> Vec<(String, u64)> {
+            rows.into_iter()
+                .map(|r| (r.start, r.usage.rx >> 20))
+                .collect()
         };
         assert_eq!(
-            rows(h.hourly),
+            rows(h.hours),
             [
-                ("2026-06-01 00:00".into(), 2.0),
-                ("2026-05-31 23:00".into(), 1.0)
+                ("2026-06-01 00:00".into(), 2),
+                ("2026-05-31 23:00".into(), 1)
             ]
         );
         assert_eq!(
-            rows(h.daily),
-            [("2026-06-01".into(), 2.0), ("2026-05-31".into(), 1.0)]
+            rows(h.days),
+            [("2026-06-01".into(), 2), ("2026-05-31".into(), 1)]
         );
         assert_eq!(
-            rows(h.monthly),
-            [("2026-06".into(), 2.0), ("2026-05".into(), 1.0)]
+            rows(h.months),
+            [("2026-06-01".into(), 2), ("2026-05-01".into(), 1)]
         );
+        // 1 June 2026 is a Monday.
+        assert_eq!(
+            rows(h.weeks),
+            [("2026-06-01".into(), 2), ("2026-05-25".into(), 1)]
+        );
+        let june = ambr::date::Date::parse("2026-06-01").unwrap();
+        assert_eq!(db::local_midnight(&pool, june).await.unwrap(), midnight);
         db::compact(&pool, midnight + 10 * 24 * 3600).await.unwrap();
     }
     let buckets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM interface_usage")
